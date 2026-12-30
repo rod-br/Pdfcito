@@ -3,7 +3,7 @@ mod pick;
 mod typing;
 
 use super::blend;
-use super::draw::{Art, Brush, Tf, crisp, hull, ink, mesh, middle, unite};
+use super::draw::{Art, Brush, Tf, contrast, crisp, hull, ink, mesh, middle, turn, unite};
 use super::fx::{self, back, lerp};
 use super::ink::{Frame, Pen};
 use super::jobs::{Got, Key, Renderer, Want};
@@ -53,6 +53,8 @@ enum Drag {
     Marquee { from: Vec2, to: Vec2, keep: Vec<Sel> },
     Draw { page: u64, pts: Vec<[f32; 2]> },
     Erase { page: u64, last: Vec2 },
+    /// Marcar el recorte, correrlo o tirar de un borde.
+    Crop { page: u64, act: Option<Act>, from: Vec2, was: [f32; 4], rails: [Vec<Rail>; 2] },
     Pages { grab: Vec2, at: usize },
 }
 
@@ -76,6 +78,22 @@ struct Tex {
     old: Option<TextureHandle>,
     born: f64,
     seen: u64,
+    tone: Arc<[Color32]>,
+}
+/// Los colores de una hoja a grandes rasgos: alcanza para elegir una letra que se lea.
+const TONE: [usize; 2] = [24, 32];
+fn tone(img: &egui::ColorImage) -> Arc<[Color32]> {
+    let ([w, h], [tw, th]) = (img.resolution(), TONE);
+    (0..tw * th).map(|i| {
+        let mut sum = [0u32; 4];
+        for k in 0..9 {
+            let at = |cell: usize, part: usize, cells: usize, len: usize| (((cell * 3 + part) * 2 + 1) * len / (cells * 6)).min(len - 1);
+            let c = img.pixels()[at(i / tw, k / 3, th, h) * w + at(i % tw, k % 3, tw, w)].to_array();
+            sum.iter_mut().zip(c).for_each(|(s, v)| *s += v as u32);
+        }
+        let [r, g, b, a] = sum.map(|v| (v / 9) as u8);
+        Color32::from_rgba_premultiplied(r, g, b, a)
+    }).collect()
 }
 
 /// Hoja borrada que se despide.
@@ -139,6 +157,10 @@ pub struct Canvas {
     pub picked: BTreeSet<u64>,
     pub typing: Option<Typing>,
     pub crop: Option<(u64, [f32; 4])>,
+    /// El recorte vale para todas las hojas.
+    pub crop_all: bool,
+    /// El recorte como se está viendo, y cuánto se oscurece lo demás.
+    cut: Option<(u64, [f32; 4], f32)>,
     pub current: usize,
     pub contents: HashMap<(u32, usize), Res<Arc<PageContent>>>,
     pub zoom: f32,
@@ -171,6 +193,8 @@ pub struct Canvas {
     /// La parte del lienzo que no tapan las barras.
     view: Rect,
     fit: bool,
+    /// Qué hoja se ajustó a la ventana, y con qué tamaño.
+    shape: Option<(u64, (f32, f32))>,
     /// El zoom sigue al tamaño de la ventana hasta que alguien lo cambia a mano.
     auto: bool,
     typing_focus: bool,
@@ -202,10 +226,10 @@ impl Default for Canvas {
             mode: Mode::Edit,
             tool: Tool::Select,
             style: ToolStyle { color: [220, 45, 32], width: 2.5, marker: [255, 214, 64], fill: None, eraser: 14.0, text: TextStyle::default() },
-            stamp: None, on: 0, sel: vec![], enter: 0, picked: BTreeSet::new(), typing: None, crop: None, current: 0, contents: HashMap::new(),
+            stamp: None, on: 0, sel: vec![], enter: 0, picked: BTreeSet::new(), typing: None, crop: None, crop_all: false, cut: None, current: 0, contents: HashMap::new(),
             zoom: 1.0, zoom_to: 1.0, point: None, trial: None, extra: None, catch: None, veil: None, resp: None, art: Art::default(), pos: Vec2::ZERO, to: Vec2::ZERO, views: HashMap::new(),
             tex: HashMap::new(), holes: vec![], bad: HashSet::new(), lift: None, errors: HashMap::new(), ghosts: vec![], drag: None, anchor: None, rect: Rect::NOTHING,
-            view: Rect::NOTHING, fit: true, auto: true, typing_focus: false, clock: 0.0, wave: -9.0, last: None, known: HashSet::new(), seen: HashMap::new(),
+            view: Rect::NOTHING, fit: true, shape: None, auto: true, typing_focus: false, clock: 0.0, wave: -9.0, last: None, known: HashSet::new(), seen: HashMap::new(),
             motions: HashMap::new(), gone: vec![], guides: vec![], hint: None, hover: None, halo: None, pop: (0, 0.0), ink: None,
         }
     }
@@ -331,14 +355,14 @@ impl Canvas {
                     self.holes.push((k.hash, k.scale, t));
                 }
                 Got::Page(k, Ok(img)) => {
-                    let page = k.page;
+                    let (page, tone) = (k.page, tone(&img));
                     self.errors.remove(&page);
                     let t = ctx.load_texture(format!("p{page}"), img, TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..TextureOptions::LINEAR });
                     // Si lo levantado ya se veía en su lugar, no hay nada que fundir.
                     let ready = self.lift.as_ref().is_some_and(|l| l.page == page && l.show);
                     let old = self.tex.remove(&page).map(|o| (o.key.hash == k.hash || ready, o.now));
                     let (old, born) = match old { None => (None, now), Some((true, _)) => (None, -1.0), Some((false, t)) => (Some(t), now) };
-                    self.tex.insert(page, Tex { key: k, now: t, old, born, seen: ctx.cumulative_pass_nr() });
+                    self.tex.insert(page, Tex { key: k, now: t, old, born, seen: ctx.cumulative_pass_nr(), tone });
                 }
                 Got::Page(k, Err(e)) => { if k.page & HOLE == 0 { self.errors.insert(k.page, e); } else { self.bad.insert(k.hash); } }
                 Got::Tile { hash, scale, img } => self.art.receive(ctx, hash, scale, img),
@@ -362,6 +386,10 @@ impl Canvas {
 
         self.picked.retain(|id| doc.pages.iter().any(|p| p.id == *id));
         self.keep_valid(doc);
+        // Si la hoja cambió de forma (se recortó, se giró o se deshizo), se vuelve a acomodar.
+        let shape = doc.pages.get(self.current).map(|p| (p.id, p.shown_size()));
+        self.fit |= self.auto && self.mode == Mode::Edit && self.shape.zip(shape).is_some_and(|(a, b)| a.0 == b.0 && a.1 != b.1);
+        self.shape = shape;
         if !doc.pages.is_empty() && (self.fit || was != view) {
             let top = self.to.y - was.height() / 2.0 / self.zoom_to;
             if self.fit || self.auto { self.zoom_to = self.best(doc) }
@@ -410,7 +438,7 @@ impl Canvas {
             let from = twins.get(&p.id).and_then(|o| {
                 // Ya se sabe cómo se ve: no hace falta esperar a que se dibuje de nuevo.
                 if let Some(t) = self.tex.get(o) {
-                    let t = Tex { key: Key { page: p.id, ..t.key.clone() }, now: t.now.clone(), old: None, born: -1.0, seen: t.seen };
+                    let t = Tex { key: Key { page: p.id, ..t.key.clone() }, now: t.now.clone(), old: None, born: -1.0, seen: t.seen, tone: t.tone.clone() };
                     self.tex.insert(p.id, t);
                 }
                 self.views.get(o).map(|o| View { k: (o.k.0 * 1.04, 0.0), lean: (0.05, 0.0), ..*o })
@@ -509,6 +537,20 @@ impl Canvas {
     /// Dónde se ve una hoja ahora mismo.
     pub fn place(&self, p: &Page) -> Option<Tf> {
         self.views.get(&p.id).map(|v| self.tf_of(v, p.size))
+    }
+    /// El color que se ve, más o menos, en un punto de la hoja.
+    fn under(&self, p: &Page, at: Vec2) -> Rgb {
+        let paper = p.bg.unwrap_or([255; 3]);
+        let filled = p.elements[p.below()..].iter().rev().filter(|e| !e.hidden && e.opacity > 0.5).find_map(|e| {
+            let q = turn(at - middle(e.rect), -e.angle.to_radians()).abs();
+            match e.kind { Kind::Shape { fill, .. } if q.x < e.rect[2] / 2.0 && q.y < e.rect[3] / 2.0 => fill, _ => None }
+        });
+        filled.unwrap_or_else(|| {
+            let cell = |v: f32, n: usize| ((v * n as f32).max(0.0) as usize).min(n - 1);
+            let c = self.tex.get(&p.id).map_or(Color32::TRANSPARENT, |t| t.tone[cell(at.y / p.size.1, TONE[1]) * TONE[0] + cell(at.x / p.size.0, TONE[0])]);
+            let c = rgb(paper).blend(c);
+            [c.r(), c.g(), c.b()]
+        })
     }
     /// El centro de lo que se ve de una hoja, en puntos de la hoja.
     pub fn heart(&self, p: &Page) -> Vec2 {

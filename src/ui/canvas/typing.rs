@@ -2,7 +2,6 @@
 use super::*;
 use crate::core::content::{Obj, ObjKind};
 use crate::core::{export, fonts};
-use crate::ui::draw::turn;
 use eframe::egui::text::LayoutJob;
 
 pub enum Typing {

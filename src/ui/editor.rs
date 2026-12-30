@@ -239,18 +239,7 @@ impl Editor {
     }
     fn apply_crop(&mut self) {
         let Some((pid, r)) = self.canvas.crop.take() else { return };
-        if let Some(i) = self.doc.pages.iter().position(|p| p.id == pid) {
-            // Una hoja que es foto pasa a hoja común con la foto encima: así se recorta sin deformar.
-            if let PageKind::Image { asset, fit, margin } = self.doc.pages[i].kind {
-                if let Some(a) = self.doc.assets.get(&asset).cloned() {
-                    let rect = export::image_rect(&a, fit, margin, self.doc.pages[i].size);
-                    let id = self.doc.id();
-                    self.doc.pages[i].kind = PageKind::Blank;
-                    self.doc.pages[i].elements.insert(0, Element::new(id, rect, Kind::Image { asset }));
-                }
-            }
-            self.doc.pages[i].crop(r);
-        }
+        if let Some(i) = self.doc.pages.iter().position(|p| p.id == pid) { self.doc.crop(i, r, self.canvas.crop_all) }
         self.canvas.tool = Tool::Select;
         self.canvas.fit();
         self.touch();
@@ -727,13 +716,30 @@ impl Editor {
                 }
             });
         }
-        if self.canvas.crop.is_some() {
-            let b = Rect::from_center_size(pos2(l.view.center().x, l.view.top() + 38.0), vec2(270.0, 52.0));
-            pill(ui, "recorte", b, 0.0, |ui| {
-                if widgets::button(ui, ic::CHECK, "Recortar", Look::Primary).on_hover_text("Enter").clicked() { self.apply_crop() }
-                if widgets::button(ui, "", "Cancelar", Look::Ghost).clicked() { self.canvas.crop = None; self.canvas.tool = Tool::Select }
+        self.crop_bar(ui, l);
+    }
+
+    /// Confirmar o dejar el recorte, siempre cerca de lo marcado.
+    fn crop_bar(&mut self, ui: &mut Ui, l: &Lay) {
+        let on = self.canvas.crop.is_some() && !self.canvas.dragging();
+        let a = spring(ui.ctx(), Id::unique("recorte-a"), on as u8 as f32, if on { 14.0 } else { 40.0 }, 0.2);
+        let Some((id, r)) = self.canvas.crop.filter(|_| on && a > 0.03) else { return };
+        let Some(tf) = self.doc.pages.iter().find(|p| p.id == id).and_then(|p| self.canvas.place(p)) else { return };
+        let b = super::blend::around(&tf.quad(r, 0.0));
+        // Abajo del recuadro; si no hay lugar, arriba; y si tampoco, adentro.
+        let (lo, hi) = (l.view.top() + 34.0, (l.view.bottom() - 92.0).max(l.view.top() + 34.0));
+        let y = if b.bottom() + 42.0 <= hi { b.bottom() + 42.0 } else if b.top() - 42.0 >= lo { b.top() - 42.0 } else { (b.bottom() - 48.0).clamp(lo, hi) };
+        let half = 135.0f32.min(l.view.width() / 2.0 - 8.0);
+        let x = b.center().x.clamp(l.view.left() + half + 6.0, l.view.right() - half - 6.0);
+        let q = Rect::from_center_size(pos2(x, y + (1.0 - a) * 12.0), vec2(270.0, 52.0));
+        ui.float(egui::UiBuilder::new().max_rect(q).id_salt("recorte"), |ui| {
+            ui.multiply_opacity(a.clamp(0.0, 1.0));
+            pill(ui, "recorte", q, 0.0, |ui| {
+                let all = self.canvas.crop_all && self.doc.pages.len() > 1;
+                if widgets::button(ui, ic::CHECK, if all { "Recortar todas" } else { "Recortar" }, Look::Primary).on_hover_text("Enter").clicked() { self.apply_crop() }
+                if widgets::button(ui, "", "Cancelar", Look::Ghost).on_hover_text("Escape").clicked() { self.take(Tool::Select) }
             });
-        }
+        });
     }
 
     /// Lo más usado, al lado de lo elegido.

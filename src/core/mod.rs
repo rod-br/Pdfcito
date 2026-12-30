@@ -10,6 +10,7 @@ pub mod model;
 pub mod render;
 pub mod sign;
 pub mod store;
+pub mod trim;
 pub mod webp;
 
 pub type Res<T> = Result<T, String>;

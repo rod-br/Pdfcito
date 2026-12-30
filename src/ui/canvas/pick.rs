@@ -2,7 +2,8 @@
 use super::*;
 use crate::core::content::{self, ObjKind};
 use crate::core::export;
-use crate::ui::draw::{grow, normalize, smooth, turn};
+use crate::ui::draw::{grow, normalize, smooth};
+use crate::ui::widgets::spring;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Sel {
@@ -61,10 +62,6 @@ fn within(r: [f32; 4], angle: f32, p: Vec2, pad: f32) -> bool {
 }
 fn norm(a: Vec2, b: Vec2) -> [f32; 4] {
     [a.x.min(b.x), a.y.min(b.y), (a.x - b.x).abs(), (a.y - b.y).abs()]
-}
-fn clamp_rect(r: [f32; 4], (w, h): (f32, f32)) -> [f32; 4] {
-    let (x, y) = (r[0].clamp(0.0, w - 8.0), r[1].clamp(0.0, h - 8.0));
-    [x, y, (r[0] + r[2]).min(w) - x, (r[1] + r[3]).min(h) - y]
 }
 fn is_line(e: &Element) -> bool {
     matches!(e.kind, Kind::Shape { shape: ShapeKind::Line | ShapeKind::Arrow, .. })
@@ -192,6 +189,16 @@ impl Canvas {
         v.push((Act::Spin, at(o, 0.0, -1.0) + turn(vec2(0.0, -27.0), tf.ang + a.to_radians())));
         v
     }
+    /// Lo que queda al recortar una hoja. Mientras no se marque nada, es entera.
+    pub(super) fn kept(&self, p: &Page) -> [f32; 4] {
+        self.crop.filter(|c| c.0 == p.id).map_or([0.0, 0.0, p.size.0, p.size.1], |c| c.1)
+    }
+    fn crop_grips(&self, p: &Page, tf: Tf) -> Vec<(Act, Pos2)> {
+        let r = self.kept(p);
+        let c = middle(r);
+        [(-1, -1), (1, -1), (1, 1), (-1, 1), (-1, 0), (1, 0), (0, -1), (0, 1)].into_iter().filter(|(x, y)| (*x != 0 || r[2] * tf.k > 50.0) && (*y != 0 || r[3] * tf.k > 50.0))
+            .map(|(x, y)| (Act::Size(x, y), tf.to(c.x + r[2] / 2.0 * x as f32, c.y + r[3] / 2.0 * y as f32))).collect()
+    }
     pub(super) fn items(&self, p: &Page) -> Vec<Item> {
         self.sel.iter().filter_map(|s| {
             let (rect, angle) = self.sel_rect(p, *s)?;
@@ -282,6 +289,15 @@ impl Canvas {
                 }
             }
         }
+        if self.tool == Tool::Crop && self.drag.is_none() {
+            let q = if resp.drag_started() { start } else { m };
+            let list = visible.iter().copied().filter(|i| self.crop.map_or(*i == self.current, |c| c.0 == doc.pages[*i].id));
+            grip = list.flat_map(|i| self.crop_grips(&doc.pages[i], tfs[i]).into_iter().map(move |g| (i, g.0, g.1.distance(q)))).filter(|g| g.2 < 14.0).min_by(|a, b| a.2.total_cmp(&b.2)).map(|g| (g.0, g.1));
+            if let (None, Some((id, r))) = (grip, self.crop) {
+                // Adentro de lo marcado se corre; afuera se marca de nuevo.
+                grip = under.filter(|i| doc.pages[*i].id == id && within(r, 0.0, tfs[*i].back(q), 0.0)).map(|i| (i, Act::Move));
+            }
+        }
         let pad = |i: usize| 3.0 / tfs[i].k;
         let touch = under.filter(|_| resp.hovered() && self.drag.is_none()).and_then(|i| self.hit(doc, &doc.pages[i], tfs[i].back(m), pad(i)).map(|s| (doc.pages[i].id, s)));
         self.hover = match (touch, self.hover) {
@@ -292,8 +308,9 @@ impl Canvas {
         if hovering && self.drag.is_none() {
             let cur = match (self.tool, grip) {
                 (_, Some((_, Act::Spin | Act::End(_)))) => CursorIcon::Grab,
+                (Tool::Crop, Some((_, Act::Move))) => CursorIcon::Move,
                 (_, Some((i, Act::Size(x, y)))) => {
-                    let a = self.frame(&doc.pages[i]).map_or(0.0, |f| f.1);
+                    let a = if self.tool == Tool::Crop { 0.0 } else { self.frame(&doc.pages[i]).map_or(0.0, |f| f.1) };
                     let d = turn(vec2(x as f32, y as f32), tfs[i].ang + a.to_radians());
                     [CursorIcon::ResizeHorizontal, CursorIcon::ResizeNwSe, CursorIcon::ResizeVertical, CursorIcon::ResizeNeSw][((d.angle().to_degrees().rem_euclid(180.0) + 22.5) / 45.0) as usize % 4]
                 }
@@ -379,10 +396,14 @@ impl Canvas {
     /// Un cuadro de texto nuevo, listo para escribir. `at` es el principio del primer renglón.
     fn write(&mut self, doc: &mut Doc, i: usize, at: Vec2, w: f32) -> bool {
         let id = doc.id();
-        let style = self.style.text.clone();
+        let mut style = self.style.text.clone();
         let h = style.size * style.line;
         let p = &mut doc.pages[i];
         let angle = up(p);
+        // Una letra que no se vería sobre esta parte de la hoja nace en un color que sí.
+        let under = [0.0, 25.0, 50.0].map(|d| self.under(p, at + turn(vec2(d, 0.0), angle.to_radians())));
+        let reads = |c: Rgb| under.iter().map(|u| contrast(c, *u)).sum::<f32>() / 3.0;
+        if style.bg.is_none() && reads(style.color) < 1.8 { style.color = if reads([255; 3]) > reads([24, 26, 32]) { [255; 3] } else { [24, 26, 32] } }
         let c = at + turn(vec2(w / 2.0, 0.0), angle.to_radians());
         let e = Element { angle, ..Element::new(id, [c.x - w / 2.0, c.y - h / 2.0, w, h], Kind::Text { text: String::new(), style }) };
         self.still(p.id, &e);
@@ -397,6 +418,11 @@ impl Canvas {
 
     /// Empieza un gesto con el botón apretado.
     fn grab(&mut self, doc: &mut Doc, tfs: &[Tf], at: Option<usize>, start: Pos2, grip: Option<(usize, Act)>, mods: egui::Modifiers) -> bool {
+        if let (Tool::Crop, Some(i)) = (self.tool, grip.map(|g| g.0).or(at)) {
+            let p = &doc.pages[i];
+            self.drag = Some(Drag::Crop { page: p.id, act: grip.map(|g| g.1), from: tfs[i].back(start), was: self.kept(p), rails: self.rails(doc, p) });
+            return false;
+        }
         if let Some((i, act)) = grip {
             let p = &doc.pages[i];
             let Some(frame) = self.frame(p) else { return false };
@@ -448,7 +474,7 @@ impl Canvas {
     fn drag_on(&mut self, ctx: &egui::Context, doc: &mut Doc, tfs: &[Tf], m: Pos2, mods: egui::Modifiers) -> bool {
         let page = match &self.drag {
             Some(Drag::Shift { .. } | Drag::Marquee { .. }) => self.on,
-            Some(Drag::Draw { page, .. } | Drag::Erase { page, .. }) => *page,
+            Some(Drag::Draw { page, .. } | Drag::Erase { page, .. } | Drag::Crop { page, .. }) => *page,
             _ => return false,
         };
         let Some(i) = doc.pages.iter().position(|p| p.id == page) else { return false };
@@ -473,6 +499,13 @@ impl Canvas {
                 false
             }
             Drag::Erase { last, .. } => { let a = std::mem::replace(last, b); self.erase(&mut doc.pages[i], a, b) }
+            Drag::Crop { act, from, was, rails, .. } => {
+                let r = self.cropped(doc.pages[i].size, tfs[i], *act, *from, b, *was, rails, mods);
+                self.crop = Some((page, r));
+                let (w, h) = if doc.pages[i].turns.rem_euclid(2) == 1 { (r[3], r[2]) } else { (r[2], r[3]) };
+                self.hint = Some(format!("{:.0} × {:.0} mm", w * MM, h * MM));
+                false
+            }
             Drag::Draw { pts, .. } => {
                 let mut b = b;
                 let first = Vec2::from(pts[0]);
@@ -498,6 +531,54 @@ impl Canvas {
         };
         self.drag = Some(drag);
         changed
+    }
+
+    /// El recorte que sale de llevar el puntero de `from` a `b`. Se pega a la hoja, a su centro y a lo que hay en ella.
+    #[allow(clippy::too_many_arguments)]
+    fn cropped(&mut self, (w, h): (f32, f32), tf: Tf, act: Option<Act>, from: Vec2, b: Vec2, was: [f32; 4], rails: &[Vec<Rail>; 2], mods: egui::Modifiers) -> [f32; 4] {
+        const MIN: f32 = 12.0;
+        let tol = if mods.command { 0.0 } else { 6.0 / tf.k };
+        let d = b - from;
+        let snap = |axis: usize, v: f32, max: f32| (v + nearest(&rails[axis], &[v], tol)).clamp(0.0, max);
+        let (mut lo, mut hi) = (vec2(was[0], was[1]), vec2(was[0] + was[2], was[1] + was[3]));
+        let (x, y) = match act { Some(Act::Size(x, y)) => (x, y), _ => (0, 0) };
+        match act {
+            Some(Act::Move) => {
+                let mut d = d;
+                if mods.shift { if d.x.abs() > d.y.abs() { d.y = 0.0 } else { d.x = 0.0 } }
+                let at = |o: f32, s: f32| [o, o + s / 2.0, o + s];
+                d.x += nearest(&rails[0], &at(lo.x + d.x, was[2]), tol);
+                d.y += nearest(&rails[1], &at(lo.y + d.y, was[3]), tol);
+                lo = vec2((lo.x + d.x).clamp(0.0, (w - was[2]).max(0.0)), (lo.y + d.y).clamp(0.0, (h - was[3]).max(0.0)));
+                hi = lo + vec2(was[2], was[3]);
+            }
+            Some(_) => {
+                if x < 0 { lo.x = snap(0, lo.x + d.x, w).min(hi.x - MIN) }
+                if x > 0 { hi.x = snap(0, hi.x + d.x, w).max(lo.x + MIN) }
+                if y < 0 { lo.y = snap(1, lo.y + d.y, h).min(hi.y - MIN) }
+                if y > 0 { hi.y = snap(1, hi.y + d.y, h).max(lo.y + MIN) }
+                if mods.shift && x != 0 && y != 0 {
+                    // Con Mayús mantiene la proporción, sin salirse de la hoja.
+                    let k = ((hi.x - lo.x) / was[2]).min((hi.y - lo.y) / was[3]);
+                    let s = vec2(was[2], was[3]) * k;
+                    if x < 0 { lo.x = hi.x - s.x } else { hi.x = lo.x + s.x }
+                    if y < 0 { lo.y = hi.y - s.y } else { hi.y = lo.y + s.y }
+                }
+            }
+            None => {
+                let a = vec2(snap(0, from.x, w), snap(1, from.y, h));
+                let mut b = vec2(snap(0, b.x, w), snap(1, b.y, h));
+                if mods.shift {
+                    let d = b - a;
+                    let s = d.x.abs().max(d.y.abs()).min(if d.x > 0.0 { w - a.x } else { a.x }).min(if d.y > 0.0 { h - a.y } else { a.y });
+                    b = a + vec2(s * d.x.signum(), s * d.y.signum());
+                }
+                (lo, hi) = (a.min(b), a.max(b));
+            }
+        }
+        let r = [lo.x, lo.y, hi.x - lo.x, hi.y - lo.y];
+        if mods.command { self.guides.clear() } else { self.mark_guides(r, rails) }
+        r
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -597,7 +678,12 @@ impl Canvas {
     fn drop(&mut self, doc: &mut Doc) -> bool {
         self.guides.clear();
         self.hint = None;
-        let Some(Drag::Draw { page, pts }) = self.drag.take() else { return false };
+        let (page, pts) = match self.drag.take() {
+            Some(Drag::Draw { page, pts }) => (page, pts),
+            // Uno que quedó en nada es un clic: se vuelve a la hoja entera.
+            Some(Drag::Crop { .. }) => { self.crop = self.crop.filter(|c| c.1[2] >= 8.0 && c.1[3] >= 8.0); return false }
+            _ => return false,
+        };
         let Some(i) = doc.pages.iter().position(|p| p.id == page) else { return false };
         let (a, b) = (Vec2::from(pts[0]), Vec2::from(*pts.last().unwrap()));
         let r = norm(a, b);
@@ -628,7 +714,6 @@ impl Canvas {
                 return true;
             }
             Tool::Redact => Element::new(id, r, Kind::Redact),
-            Tool::Crop => { self.crop = Some((page, clamp_rect(r, doc.pages[i].size))); return false }
             Tool::Shape(s) => {
                 self.select(page, vec![Sel::El(id)]);
                 self.tool = Tool::Select;
@@ -852,6 +937,7 @@ impl Canvas {
         if self.pop.0 != mark { self.pop = (mark, now) }
         let pop = if theme::calm() { 1.0 } else { back((now - self.pop.1) as f32 / 0.24) };
         if now - self.pop.1 < 0.24 { ctx.request_repaint() }
+        if self.tool != Tool::Crop { self.cut = None }
         for i in visible.iter().copied().filter(|i| *i < doc.pages.len()) {
             let (p, tf) = (&doc.pages[i], tfs[i]);
             if let Some((_, r, a, k)) = self.halo.filter(|h| h.0 == p.id) { line(grow(r, 1.5 / tf.k), tf, a, Stroke::new(1.5, c.blue.gamma_multiply(0.75 * k))) }
@@ -888,16 +974,45 @@ impl Canvas {
                 paint.line_segment([a, b], Stroke::new(1.2, c.red));
                 for q in [a, b] { paint.circle_filled(q, 2.6, c.red); }
             }
-            if let Some((_, r)) = self.crop.filter(|c| c.0 == p.id) {
+            if self.tool == Tool::Crop && self.crop.map_or(i == self.current, |c| c.0 == p.id) {
                 let (w, h) = p.size;
-                let dark = Color32::from_black_alpha(125);
+                // Lo marcado se acomoda solo: abre desde el borde, y sigue a la mano sin demora.
+                let to = self.kept(p);
+                let held = matches!(self.drag, Some(Drag::Crop { .. }));
+                let (mut r, mut a) = self.cut.filter(|c| c.0 == p.id).map_or((grow([0.0, 0.0, w, h], 16.0 / tf.k), 0.0), |c| (c.1, c.2));
+                let t = if held || theme::calm() { 1.0 } else { 1.0 - (-dt(ctx) * 16.0).exp() };
+                (0..4).for_each(|i| r[i] = lerp(r[i], to[i], t));
+                a = lerp(a, 1.0, if theme::calm() { 1.0 } else { 1.0 - (-dt(ctx) * 12.0).exp() });
+                if (0..4).any(|i| (r[i] - to[i]).abs() > 0.05) || a < 0.99 { ctx.request_repaint() }
+                self.cut = Some((p.id, r, a));
+                let dark = Color32::from_black_alpha((125.0 * a) as u8);
                 for q in [[0.0, 0.0, w, r[1]], [0.0, r[1] + r[3], w, h - r[1] - r[3]], [0.0, r[1], r[0], r[3]], [r[0] + r[2], r[1], w - r[0] - r[2], r[3]]] {
                     if q[2] > 0.0 && q[3] > 0.0 { paint.add(Shape::convex_polygon(tf.quad(q, 0.0).to_vec(), dark, Stroke::NONE)); }
                 }
-                line(r, tf, 0.0, Stroke::new(2.0, Color32::WHITE));
-                for t in [1.0 / 3.0, 2.0 / 3.0] {
-                    paint.line_segment([tf.to(r[0] + r[2] * t, r[1]), tf.to(r[0] + r[2] * t, r[1] + r[3])], Stroke::new(1.0, Color32::from_white_alpha(120)));
-                    paint.line_segment([tf.to(r[0], r[1] + r[3] * t), tf.to(r[0] + r[2], r[1] + r[3] * t)], Stroke::new(1.0, Color32::from_white_alpha(120)));
+                line(r, tf, 0.0, Stroke::new(3.2, Color32::from_black_alpha((70.0 * a) as u8)));
+                line(r, tf, 0.0, Stroke::new(1.8, Color32::WHITE.gamma_multiply(a)));
+                // La cuadrícula aparece sólo mientras se acomoda.
+                let g = spring(ctx, Id::unique("tercios"), held as u8 as f32, 18.0, 0.0);
+                if g > 0.02 {
+                    let s = |w: f32, c: Color32| Stroke::new(w, c.gamma_multiply(g * 0.55));
+                    for t in [1.0 / 3.0, 2.0 / 3.0] {
+                        for s in [s(2.4, Color32::from_black_alpha(110)), s(1.0, Color32::WHITE)] {
+                            paint.line_segment([tf.to(r[0] + r[2] * t, r[1]), tf.to(r[0] + r[2] * t, r[1] + r[3])], s);
+                            paint.line_segment([tf.to(r[0], r[1] + r[3] * t), tf.to(r[0] + r[2], r[1] + r[3] * t)], s);
+                        }
+                    }
+                }
+                // Escuadras gruesas en las esquinas y una barrita en cada lado.
+                let (c, bar) = (middle(r), (22.0 / tf.k).min(r[2] / 3.0).min(r[3] / 3.0));
+                for (act, home) in self.crop_grips(p, tf) {
+                    let Act::Size(x, y) = act else { continue };
+                    let near = pointer.is_some_and(|m| m.distance(home) < 14.0) && !held;
+                    let (x, y, k) = (x as f32, y as f32, if near { 1.35 } else { 1.0 });
+                    let q = vec2(c.x + r[2] / 2.0 * x, c.y + r[3] / 2.0 * y);
+                    let pts: Vec<Pos2> = if x != 0.0 && y != 0.0 { vec![q - vec2(0.0, y * bar * k), q, q - vec2(x * bar * k, 0.0)] } else { let d = vec2(y.abs(), x.abs()) * bar * 0.6 * k; vec![q - d, q + d] }
+                        .into_iter().map(|v| tf.to(v.x, v.y)).collect();
+                    paint.add(Shape::line(pts.clone(), Stroke::new(7.0 * k, Color32::from_black_alpha((80.0 * a) as u8))));
+                    paint.add(Shape::line(pts, Stroke::new(4.6 * k, Color32::WHITE.gamma_multiply(a))));
                 }
             }
             if let Some(Drag::Marquee { from, to, .. }) = self.drag.as_ref().filter(|_| p.id == self.on) {

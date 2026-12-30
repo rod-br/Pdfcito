@@ -30,7 +30,7 @@ impl Editor {
                 (Some(Sel::El(id)), _) if edit => self.element_panel(ui, id),
                 (Some(Sel::Obj(o)), _) if edit => self.object_panel(ui, o),
                 _ if edit && self.canvas.sel.len() > 1 => self.many_panel(ui),
-                (_, t) if edit && !matches!(t, Tool::Select | Tool::Hand) => self.tool_panel(ui, t),
+                (_, t) if edit && !matches!(t, Tool::Select | Tool::Hand) => self.tool_panel(app, ui, t),
                 _ if edit && self.special == Some(Special::Base) => self.base_panel(ui),
                 _ if edit && self.special == Some(Special::Paper) => self.paper_panel(ui),
                 _ => self.page_panel(app, ui),
@@ -39,7 +39,7 @@ impl Editor {
         });
     }
 
-    fn tool_panel(&mut self, ui: &mut Ui, t: Tool) {
+    fn tool_panel(&mut self, app: &mut App, ui: &mut Ui, t: Tool) {
         let s = &mut self.canvas.style;
         match t {
             Tool::Text => {
@@ -63,7 +63,9 @@ impl Editor {
             }
             Tool::Crop => {
                 widgets::title(ui, "Recortar");
-                widgets::muted(ui, "Arrastrá sobre la hoja lo que querés conservar. Se puede deshacer.");
+                widgets::muted(ui, "Marcá lo que querés conservar o tirá de los bordes. Enter recorta, y se puede deshacer.");
+                if widgets::button_sized(ui, ic::FRAME_CORNERS, "Ajustar al contenido", Look::Soft, ui.available_width()).on_hover_text("Saca los márgenes de más").clicked() { self.snug(app) }
+                if self.doc.pages.len() > 1 { widgets::toggle(ui, &mut self.canvas.crop_all, "Igual en todas las hojas"); }
             }
             Tool::Redact => {
                 widgets::title(ui, "Censurar");
@@ -77,6 +79,20 @@ impl Editor {
                 widgets::muted(ui, if t == Tool::Pen { "Los trazos seguidos van a la misma capa. Con E se borran por partes." } else { "Con Mayús sale derecha y proporcionada." });
             }
         }
+    }
+
+    /// Busca dónde termina el contenido, sin frenar nada aunque sean muchas hojas.
+    fn snug(&mut self, app: &mut App) {
+        let (doc, i, all) = (Arc::new(self.doc.clone()), self.canvas.current, self.canvas.crop_all);
+        let Some(id) = doc.pages.get(i).map(|p| p.id) else { return };
+        app.jobs.run(move || {
+            let r = doc.snug(i, all);
+            Box::new(move |app: &mut App, _: &egui::Context| match (r, app.ed.as_mut()) {
+                (Some(r), Some(ed)) if ed.canvas.tool == Tool::Crop => ed.canvas.crop = Some((id, r)),
+                (None, _) => app.toast("El contenido ya llega hasta los bordes".into(), true, None, None),
+                _ => {}
+            })
+        });
     }
 
     fn element_panel(&mut self, ui: &mut Ui, eid: u64) {

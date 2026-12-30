@@ -71,6 +71,8 @@ pub struct App {
     reveal: Option<Reveal>,
     /// Desde cuándo se espera la foto para cambiar de tema.
     flipping: Option<f64>,
+    /// Teclas que esperan al cuadro siguiente.
+    late: Vec<egui::Event>,
     toasts: Vec<Toast>,
     party: Option<f64>,
     pending: Vec<PathBuf>,
@@ -88,7 +90,7 @@ impl App {
         std::thread::spawn(|| std::sync::LazyLock::force(&crate::core::fonts::SYSTEM_FAMILIES).len());
         Self {
             screen: Screen::Home, ed: None, conv: Convert::default(), set, jobs: Jobs::new(&cc.egui_ctx), fonts, cito: Cito::default(), dialog: None, busy: None, shows: 0,
-            thumbs: Default::default(), flight: None, reveal: None, flipping: None, toasts: vec![], party: None, pending: files, settings_dirty: false, shown: Screen::Home, changed_at: 0.0,
+            thumbs: Default::default(), flight: None, reveal: None, flipping: None, late: vec![], toasts: vec![], party: None, pending: files, settings_dirty: false, shown: Screen::Home, changed_at: 0.0,
         }
     }
 
@@ -591,7 +593,23 @@ impl App {
     }
 }
 
+/// egui atiende Escape y Tab antes que las letras que llegaron en el mismo cuadro, y lo último que se escribió se perdería.
+/// Dice desde qué evento hay que esperar al cuadro siguiente.
+fn hasty(events: &[egui::Event]) -> Option<usize> {
+    use egui::{Event, Key};
+    let leaves = |e: &Event| matches!(e, Event::Key { key: Key::Escape | Key::Tab, pressed: true, .. });
+    let first = events.iter().position(|e| !leaves(e) && matches!(e, Event::Text(_) | Event::Ime(_) | Event::Paste(_) | Event::Cut | Event::Key { pressed: true, .. }))?;
+    events[first..].iter().position(leaves).map(|k| first + k)
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !self.late.is_empty() { raw.events.splice(0..0, std::mem::take(&mut self.late)); }
+        if let Some(k) = hasty(&raw.events) {
+            self.late = raw.events.split_off(k);
+            ctx.request_repaint();
+        }
+    }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         theme::apply(&ctx, self.set.dark, self.set.calm, self.reveal.is_some());
@@ -736,6 +754,17 @@ fn reveal(p: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_letter_goes_before_escape() {
+        use egui::{Event, Key};
+        let key = |key, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        let o = || Event::Text("o".into());
+        assert_eq!(hasty(&[key(Key::O, true), o(), key(Key::O, false), key(Key::Escape, true), key(Key::Escape, false)]), Some(3));
+        assert_eq!(hasty(&[key(Key::Escape, true), o(), key(Key::Tab, true)]), Some(2));
+        assert_eq!(hasty(&[key(Key::Escape, true), key(Key::Escape, false)]), None);
+        assert_eq!(hasty(&[key(Key::A, true), o()]), None);
+    }
 
     #[test]
     fn copied_files_come_as_text() {

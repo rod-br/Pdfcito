@@ -16,6 +16,13 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+/// Cuánto se distingue un color sobre otro, de 1 (nada) a 21.
+pub fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let lum = |c: Rgb| { let [r, g, b] = c.map(|v| (v as f32 / 255.0).powf(2.2)); 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05 };
+    let (a, b) = (lum(a), lum(b));
+    a.max(b) / a.min(b)
+}
+
 /// De espacio base de la página a pantalla.
 #[derive(Clone, Copy)]
 pub struct Tf {
