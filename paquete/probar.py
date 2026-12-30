@@ -130,9 +130,9 @@ if WINDOWS and (mesa := os.environ.get("MESA")):
     if "OpenGL 2.1" not in aviso.value: fallar("El aviso no explica qué falta")
     cerrar(h)
     if p.wait(30) != 1: fallar("Sin OpenGL tendría que salir con error")
-    # …y después, con OpenGL por software, solo para esta prueba.
+    # …y después, con OpenGL por software, solo para esta prueba. Si Mesa elige sola prueba con Direct3D 12, que ahí se cae.
     for dll in ("opengl32.dll", "libgallium_wgl.dll"): shutil.copy(pathlib.Path(mesa) / dll, PROGRAMA.parent)
-    os.environ["PATH"] = mesa + os.pathsep + os.environ["PATH"]
+    os.environ |= {"PATH": mesa + os.pathsep + os.environ["PATH"], "GALLIUM_DRIVER": "llvmpipe"}
 
 carta = obra / "Carta al ñandú.md"
 carta.write_text("# Carta al ñandú\n\n¿Cómo va? Esto se escribió en **negrita** y en *cursiva*.\n\n- Uno\n- Dos\n\n| Fruta | Precio |\n|---|---|\n| Pera | 10 |\n| Limón | 20 |\n", encoding="utf-8")

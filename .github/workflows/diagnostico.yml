@@ -1,4 +1,4 @@
-# Pasajero: averigua por qué la prueba no ve la ventana en Windows, con lo que ya armó otra corrida.
+# Pasajero: corre la prueba de Windows con lo que ya armó otra corrida, sin esperar a que compile.
 name: Diagnóstico
 on:
   push:
@@ -10,59 +10,16 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
+      - run: python -m pip install pillow
       - uses: actions/download-artifact@v4
         with: { name: descargas, path: descargas, run-id: 52797848707, github-token: "${{ github.token }}" }
-      - name: Mesa
-        run: |
-          C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa; pacman -Q | grep -E 'mesa|llvm|gcc|zstd|zlib|spirv|expat|xml|icu'" | Tee-Object pacman.txt | Out-Null
-          python -c "t=open('pacman.txt',encoding='utf-16',errors='replace').read() if open('pacman.txt','rb').read(2)==b'\xff\xfe' else open('pacman.txt',errors='replace').read(); print('::notice title=pacman::'+t[-3000:].replace('%','%25').replace('\r','').replace('\n','%0A'))"
-      - name: Probar
-        shell: bash
-        run: |
-          cat > d.py <<'FIN'
-          import ctypes, os, pathlib, shutil, subprocess, sys, time
-          from ctypes import wintypes as t
-          sys.stdout.reconfigure(encoding="utf-8")
-          u = ctypes.windll.user32
-          def di(titulo, x): print(f"::notice title={titulo}::" + x[-7000:].replace("%", "%25").replace("\r", "").replace("\n", "%0A"), flush=True)
-          def ventanas(pid):
-              v = []
-              @ctypes.WINFUNCTYPE(t.BOOL, t.HWND, t.LPARAM)
-              def cada(h, _):
-                  q = t.DWORD(); u.GetWindowThreadProcessId(t.HWND(h), ctypes.byref(q))
-                  if q.value == pid:
-                      a, b, r = ctypes.create_unicode_buffer(300), ctypes.create_unicode_buffer(300), t.RECT()
-                      u.GetWindowTextW(t.HWND(h), a, 300); u.GetClassNameW(t.HWND(h), b, 300); u.GetWindowRect(t.HWND(h), ctypes.byref(r))
-                      v.append((a.value, b.value, bool(u.IsWindowVisible(t.HWND(h))), (r.left, r.top, r.right, r.bottom)))
-                  return True
-              u.EnumWindows(cada, 0); return v
-          sh = lambda c: subprocess.run(["powershell", "-NoProfile", "-Command", c], capture_output=True, text=True, errors="replace").stdout.strip()
-          subprocess.run([r"descargas\Pdfcito-Windows-instalador.exe", "/S"], check=True)
-          P = pathlib.Path(os.environ["LOCALAPPDATA"]) / "Programs/Pdfcito/pdfcito.exe"
-          mesa = r"C:\msys64\ucrt64\bin"
-          di("sistema", sh("(Get-CimInstance Win32_OperatingSystem).Caption; (Get-CimInstance Win32_VideoController).Name; (Get-Item C:\\Windows\\System32\\opengl32.dll).VersionInfo.FileVersion") + "\n" + "\n".join(f"{x.name} {x.stat().st_size}" for x in pathlib.Path(mesa).glob("*.dll"))[:3000])
-          for d in ("opengl32.dll", "libgallium_wgl.dll"): shutil.copy(f"{mesa}\\{d}", P.parent)
-          carta = pathlib.Path("Carta al ñandú.md").resolve(); carta.write_text("# Carta\n\nHola **vos**\n", encoding="utf-8")
-          def caso(nombre, que, **mas):
-              datos = pathlib.Path("datos-" + nombre).resolve()
-              e = os.environ | {"PATH": mesa + ";" + os.environ["PATH"], "PDFCITO_DATA": str(datos), "RUST_BACKTRACE": "1", "MESA_DEBUG": "1", "LIBGL_DEBUG": "verbose"} | mas
-              with open("dicho.txt", "wb") as f: p = subprocess.Popen([P, *que], stdout=f, stderr=f, env=e)
-              x = []
-              for s in range(1, 41):
-                  time.sleep(1)
-                  if p.poll() is not None: x.append(f"terminó a los {s} s con {p.returncode & 0xffffffff:#x}"); break
-                  if s in (2, 10, 25, 40): x.append(f"{s} s: {ventanas(p.pid)} " + sh(f"$q=Get-Process -Id {p.pid}; 'cpu ' + $q.CPU + ' hilos ' + $q.Threads.Count + ' responde ' + $q.Responding + ' memoria ' + [int]($q.WorkingSet64/1MB)"))
-              if p.poll() is None:
-                  x.append("módulos: " + sh(f"(Get-Process -Id {p.pid}).Modules.ModuleName -join ' '"))
-                  p.kill()
-              x.append("dijo: " + open("dicho.txt", encoding="utf-8", errors="replace").read()[-2500:])
-              di(nombre, "\n".join(x))
-          caso("carta", [carta])
-          caso("sola", [])
-          caso("softpipe", [carta], GALLIUM_DRIVER="softpipe")
-          caso("sin-hilos", [carta], LP_NUM_THREADS="0")
-          di("caídas", subprocess.run(["wevtutil", "qe", "Application", "/c:4", "/rd:true", "/f:text", "/q:*[System[Provider[@Name='Application Error' or @Name='Application Hang' or @Name='SideBySide' or @Name='Windows Error Reporting']]]"], capture_output=True, text=True, errors="replace").stdout)
-          FIN
-          python d.py
+      - run: |
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa"
+          "MESA=C:\msys64\ucrt64\bin" >> $env:GITHUB_ENV
+      - run: python paquete/probar.py descargas capturas
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: capturas, path: capturas }
