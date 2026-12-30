@@ -89,5 +89,14 @@ jobs:
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - uses: actions/download-artifact@v4
         with: { name: descargas, path: descargas }
-      - run: gh release create "$GITHUB_REF_NAME" descargas/* --verify-tag --title "Pdfcito ${GITHUB_REF_NAME#v}" --notes-file paquete/novedades.md
+      # Si el release se creó desde la web, se le suman los archivos y se respeta lo que tenga escrito.
+      - name: Publicar
         env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          datos=(--title "Pdfcito ${GITHUB_REF_NAME#v}" --notes-file paquete/novedades.md)
+          if texto=$(gh release view "$GITHUB_REF_NAME" --json body --jq .body); then
+            gh release upload "$GITHUB_REF_NAME" descargas/* --clobber
+            [ -n "$texto" ] || gh release edit "$GITHUB_REF_NAME" "${datos[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" descargas/* --verify-tag "${datos[@]}"
+          fi
