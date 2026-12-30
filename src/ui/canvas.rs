@@ -350,7 +350,8 @@ impl Canvas {
     /// Dibuja todo y atiende al puntero. `view` es la parte libre de barras. Devuelve si el documento cambió.
     pub fn show(&mut self, ui: &mut Ui, view: Rect, doc: &mut Doc, snap: &Arc<Doc>, r: &Renderer, fonts: &mut Fonts) -> bool {
         let rect = ui.available_rect_before_wrap();
-        let resized = self.view != view;
+        let was = self.view;
+        let chosen = if was != view { self.chosen(doc) } else { None };
         (self.rect, self.view) = (rect, view);
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
@@ -361,11 +362,19 @@ impl Canvas {
 
         self.picked.retain(|id| doc.pages.iter().any(|p| p.id == *id));
         self.keep_valid(doc);
-        if !doc.pages.is_empty() && (self.fit || (resized && self.auto)) {
-            self.zoom_to = self.best(doc);
+        if !doc.pages.is_empty() && (self.fit || was != view) {
+            let top = self.to.y - was.height() / 2.0 / self.zoom_to;
+            if self.fit || self.auto { self.zoom_to = self.best(doc) }
             if std::mem::take(&mut self.fit) {
                 self.focus(doc, self.current);
                 if self.views.is_empty() { (self.zoom, self.pos) = (self.zoom_to * 0.94, self.to + vec2(0.0, -40.0)) }
+            } else if was.is_positive() {
+                // Cambió el lugar libre: lo de arriba se queda arriba, nada pega un salto y lo elegido no se tapa, ni con la barrita de las hojas.
+                self.pos += (view.center() - was.center()) / self.zoom;
+                self.to.y = top + view.height() / 2.0 / self.zoom_to;
+                if let (Some(a), Some(b)) = (chosen, self.chosen(doc)) && a.intersects(was) {
+                    self.to.y += (b.bottom() + 66.0 - view.bottom()).min(b.top() - 16.0 - view.top()).max(0.0) / self.zoom_to;
+                }
             }
         }
         self.camera(ui, &resp, doc);
@@ -485,6 +494,15 @@ impl Canvas {
             k: v.k.0 * self.zoom,
             ang: v.ang.0 * std::f32::consts::FRAC_PI_2 + v.lean.0,
         }
+    }
+    /// Dónde va a quedar lo elegido cuando la cámara termine de moverse.
+    fn chosen(&self, doc: &Doc) -> Option<Rect> {
+        if self.mode != Mode::Edit { return None }
+        let i = self.page_of(doc)?;
+        let (p, (c, k)) = (&doc.pages[i], *self.targets(doc, None).get(i)?);
+        let (r, angle) = self.frame(p)?;
+        let tf = Tf { c: self.view.center() + (c - self.to) * self.zoom_to, size: p.size, k: k * self.zoom_to, ang: p.turns as f32 * std::f32::consts::FRAC_PI_2 };
+        Some(Rect::from_points(&tf.quad(r, angle)))
     }
     /// Ya se la ve dibujada, no sólo el papel.
     pub fn sharp(&self, p: &Page) -> bool { p.kind == PageKind::Blank || self.errors.contains_key(&p.id) || self.tex.get(&p.id).is_some_and(|t| self.clock - t.born > 0.2) }

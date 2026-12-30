@@ -221,10 +221,6 @@ impl Font {
             d.get_deref(k, doc).and_then(|o| o.as_name()).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default()
         };
         let two = name_of(d, b"Subtype") == "Type0";
-        let raw = name_of(d, b"BaseFont");
-        let subset = raw.len() > 7 && raw.as_bytes()[6] == b'+';
-        let name = if subset { raw[7..].to_string() } else { raw };
-        let mut f = Font { name, two, uni: HashMap::new(), widths: HashMap::new(), dw: 0.0, asc: 0.8, desc: -0.2, subset };
         let desc_font = d
             .get_deref(b"DescendantFonts", doc)
             .and_then(|o| o.as_array())
@@ -234,6 +230,11 @@ impl Font {
             .and_then(|(_, o)| o.as_dict().ok());
         let holder = desc_font.unwrap_or(d);
         let descriptor = holder.get_deref(b"FontDescriptor", doc).and_then(|o| o.as_dict()).ok();
+        // Las Type3 no tienen `BaseFont`: si dicen cómo se llaman, es en el descriptor.
+        let raw = Some(name_of(d, b"BaseFont")).filter(|n| !n.is_empty()).or_else(|| Some(name_of(descriptor?, b"FontName"))).unwrap_or_default();
+        let subset = raw.as_bytes().get(6) == Some(&b'+');
+        let name = if subset { raw[7..].to_string() } else { raw };
+        let mut f = Font { name, two, uni: HashMap::new(), widths: HashMap::new(), dw: 0.0, asc: 0.8, desc: -0.2, subset };
         if let Some(fd) = descriptor {
             let g = |k: &[u8]| fd.get_deref(k, doc).ok().and_then(|o| o.as_float_f64().ok());
             if let Some(a) = g(b"Ascent").filter(|a| (300.0..1300.0).contains(a)) {
@@ -744,7 +745,7 @@ impl PageContent {
                     tm = Mat::translate(tx, 0.0).then(tm);
                     // Texto invisible (capa OCR) o vacío: no se ofrece para editar.
                     if gs.tr == 3.0 || size < 0.5 || (text.trim().is_empty() && !font.uni.is_empty()) {
-                        if let Some(r) = run.as_mut().filter(|r| r.font == gs.font && !text.is_empty()) {
+                        if let Some(r) = run.as_mut().filter(|r| self.kin(&r.font, &gs.font) && !text.is_empty()) {
                             let d = (o0.0 - r.end.0, o0.1 - r.end.1);
                             if gs.tr != 3.0 && (d.0 * dir.1 - d.1 * dir.0).abs() < size * 0.2 && (d.0 * dir.0 + d.1 * dir.1).abs() < size && !r.obj_text().ends_with(' ') {
                                 r.obj_text().push(' ');
@@ -760,7 +761,7 @@ impl PageContent {
                         let d = (o0.0 - r.end.0, o0.1 - r.end.1);
                         let along = d.0 * dir.0 + d.1 * dir.1;
                         let across = (d.0 * dir.1 - d.1 * dir.0).abs();
-                        let same = r.font == gs.font && r.obj.color == color && r.obj.layer == layer && (r.size - size).abs() < 0.05
+                        let same = self.kin(&r.font, &gs.font) && r.obj.color == color && r.obj.layer == layer && (r.size - size).abs() < 0.05
                             && (r.dir.0 - dir.0).abs() + (r.dir.1 - dir.1).abs() < 0.01;
                         if same && across < size * 0.1 && (-0.4 * size..0.9 * size).contains(&along) {
                             if along > size * 0.16 && !r.obj_text().ends_with(' ') && !text.starts_with(' ') {
@@ -790,44 +791,61 @@ impl PageContent {
         self.ops = ops;
     }
 
-    /// Codifica `text` con la fuente original, si todos los caracteres existen en ella.
-    fn encode(&self, res: &[u8], text: &str) -> Option<Vec<Object>> {
-        let font = self.fonts.get(res)?;
-        let mut rev: BTreeMap<&str, u32> = BTreeMap::new();
+    /// ¿Son la misma letra? Muchos programas parten una fuente en varias: «Cuaderno» usa dos.
+    fn kin(&self, a: &[u8], b: &[u8]) -> bool {
+        let name = |k| self.fonts.get(k).map(|f| f.name.as_str()).filter(|n| !n.is_empty());
+        a == b || name(a).is_some() && name(a) == name(b)
+    }
+
+    /// Lo que se puede escribir con una fuente: cada letra y su código.
+    fn letters(&self, res: &[u8]) -> BTreeMap<&str, u32> {
+        let mut rev = BTreeMap::new();
+        let Some(font) = self.fonts.get(res) else { return rev };
         if !font.subset && !font.two {
-            for (c, u) in font.uni.iter().filter(|(c, _)| font.widths.get(c).is_some_and(|w| *w > 0.0)) {
-                rev.insert(u, *c);
-            }
+            rev.extend(font.uni.iter().filter(|(c, _)| font.widths.get(c).is_some_and(|w| *w > 0.0)).map(|(c, u)| (u.as_str(), *c)));
         }
         // En una fuente recortada sólo es seguro lo que ya aparece dibujado en la página.
-        for (i, s) in self.shows.iter().filter(|(_, s)| s.font == res) {
-            let _ = s;
-            let mut add = |b: &[u8]| {
-                for c in font.codes(b) {
-                    if let Some(u) = font.uni.get(&c) { rev.insert(u, c); }
-                }
-            };
+        for (i, _) in self.shows.iter().filter(|(_, s)| s.font == res) {
+            let mut add = |b: &[u8]| rev.extend(font.codes(b).filter_map(|c| Some((font.uni.get(&c)?.as_str(), c))));
             match self.ops[*i].operands.last() {
                 Some(Object::Array(v)) => v.iter().filter_map(|o| o.as_str().ok()).for_each(&mut add),
                 Some(o) => o.as_str().into_iter().for_each(&mut add),
                 None => {}
             }
         }
-        let mut out: Vec<Object> = vec![];
-        let mut buf: Vec<u8> = vec![];
+        rev
+    }
+
+    /// Codifica `text` con la fuente original y sus hermanas, si todos los caracteres existen en ellas.
+    fn encode(&self, res: &[u8], text: &str) -> Option<Vec<(Vec<u8>, Vec<Object>)>> {
+        let mut kin: Vec<&Vec<u8>> = self.fonts.keys().filter(|k| self.kin(k, res)).collect();
+        kin.sort_by_key(|k| (k.as_slice() != res, *k));
+        let known: Vec<_> = kin.into_iter().map(|k| (k, self.letters(k), self.fonts[k].two)).collect();
+        known.first()?;
+        let mut out: Vec<(Vec<u8>, Vec<Object>)> = vec![];
+        let (mut at, mut buf) = (0, vec![]);
         for ch in text.chars() {
             let mut b = [0; 4];
-            match rev.get(&*ch.encode_utf8(&mut b)) {
-                Some(c) if font.two => buf.extend((*c as u16).to_be_bytes()),
-                Some(c) => buf.push(*c as u8),
-                None if ch == ' ' => {
-                    out.push(Object::string_literal(std::mem::take(&mut buf)));
-                    out.push(num(-270.0));
-                }
-                None => return None,
+            let ch: &str = ch.encode_utf8(&mut b);
+            // La que se viene usando va primero: así no se cambia de fuente de gusto.
+            let found = std::iter::once(at).chain(0..known.len()).find_map(|k| Some((k, *known.get(k)?.1.get(ch)?)));
+            let Some((k, c)) = found else {
+                if ch != " " { return None }
+                let gap = [Object::string_literal(std::mem::take(&mut buf)), num(-270.0)];
+                match out.last_mut() { Some(l) => l.1.extend(gap), None => out.push((known[at].0.clone(), gap.into())) }
+                continue;
+            };
+            if k != at || out.is_empty() {
+                if let Some(l) = out.last_mut() { l.1.push(Object::string_literal(std::mem::take(&mut buf))) }
+                at = k;
+                out.push((known[k].0.clone(), vec![]));
             }
+            if known[k].2 { buf.extend((c as u16).to_be_bytes()) } else { buf.push(c as u8) }
         }
-        out.push(Object::string_literal(buf));
+        match out.last_mut() {
+            Some(l) => l.1.push(Object::string_literal(buf)),
+            None => out.push((res.to_vec(), vec![Object::string_literal(buf)])),
+        }
         Some(out)
     }
 
@@ -888,7 +906,7 @@ impl PageContent {
         let Some(o) = self.objects.get(e.obj) else { return [0.0; 4] };
         let (Some(t), Some(s)) = (&e.text, o.ops.first().and_then(|i| self.shows.get(i))) else { return o.rect };
         let (Some(font), Some(parts)) = (self.fonts.get(&s.font), self.encode(&s.font, t)) else { return o.rect };
-        let tx = font.read(&parts, s.st).0;
+        let tx: f64 = parts.iter().filter_map(|(k, v)| Some(self.fonts.get(k)?.read(v, s.st).0)).sum();
         let m = s.tm.then(s.ctm).then(self.geom.to_base);
         let (lo, hi) = (s.st[5] + font.desc * s.st[0], s.st[5] + font.asc * s.st[0]);
         bounds(&[m.at(0.0, lo), m.at(tx, lo), m.at(tx, hi), m.at(0.0, hi)], 0.0)
@@ -925,19 +943,19 @@ impl PageContent {
         let s = &self.shows[&i];
         let shown = match &e.text {
             Some(t) => self.encode(&s.font, t).ok_or("Falta un carácter en la fuente original")?,
-            None => match self.ops[i].operands.last() {
+            None => vec![(s.font.clone(), match self.ops[i].operands.last() {
                 Some(Object::Array(v)) => v.clone(),
                 Some(s) => vec![s.clone()],
                 None => vec![],
-            },
+            })],
         };
-        Ok(vec![
-            op("BT", &[]),
-            Operation::new("Tf", vec![Object::Name(s.font.clone()), num(s.st[0])]),
-            op("Tc", &[s.st[1]]), op("Tw", &[s.st[2]]), op("Tz", &[s.st[3] * 100.0]), op("Tr", &[s.st[4]]), op("Ts", &[s.st[5]]), op("Tm", &s.tm.0),
-            Operation::new("TJ", vec![Object::Array(shown)]),
-            op("ET", &[]),
-        ])
+        let mut out = vec![op("BT", &[]), op("Tc", &[s.st[1]]), op("Tw", &[s.st[2]]), op("Tz", &[s.st[3] * 100.0]), op("Tr", &[s.st[4]]), op("Ts", &[s.st[5]]), op("Tm", &s.tm.0)];
+        for (font, parts) in shown {
+            out.push(Operation::new("Tf", vec![Object::Name(font), num(s.st[0])]));
+            out.push(Operation::new("TJ", vec![Object::Array(parts)]));
+        }
+        out.push(op("ET", &[]));
+        Ok(out)
     }
 
     /// Dibuja un objeto partiendo de la hoja limpia: lleva consigo su recorte, sus colores y su estado.

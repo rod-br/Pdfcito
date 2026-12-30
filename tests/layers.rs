@@ -188,6 +188,45 @@ fn curves_have_tight_boxes() {
     assert_eq!(size, [(200.0, 200.0), (200.0, 200.0), (100.0, 100.0), (100.0, 100.0)], "un círculo mide lo mismo girado");
 }
 
+/// Chrome y otros parten una misma letra en varias fuentes: la palabra se ofrece entera y se reescribe usando todas.
+#[test]
+fn split_fonts_make_one_word() {
+    let mut d = Document::with_version("1.7");
+    // Cada mitad dibuja lo suyo con los mismos códigos, y dice su nombre donde le toca.
+    let mut font = |half: &str, name: &str, kind: &str| {
+        let names: Vec<Object> = std::iter::once(65.into()).chain(half.split(' ').map(|n| Object::Name(n.into()))).collect();
+        let mut f = dictionary! {
+            "Type" => "Font", "Subtype" => kind, "FirstChar" => 65, "LastChar" => 68, "Widths" => vec![600.into(); 4],
+            "Encoding" => dictionary! { "Type" => "Encoding", "Differences" => names }
+        };
+        if kind == "Type3" { f.set("FontDescriptor", dictionary! { "Type" => "FontDescriptor", "FontName" => name }) } else { f.set("BaseFont", name) }
+        d.add_object(f)
+    };
+    let (one, two) = (font("C u e r", "AAAAAA+Helvetica", "Type1"), font("a d n o", "BBBBBB+Helvetica", "Type3"));
+    let body = "BT /F1 20 Tf 50 300 Td (AB) Tj /F2 20 Tf 24 0 Td (AB) Tj /F1 20 Tf 24 0 Td (CD) Tj /F2 20 Tf 24 0 Td (CD) Tj ET";
+    let body = d.add_object(Stream::new(Dictionary::new(), body.into()));
+    let tree = d.new_object_id();
+    let page = d.add_object(dictionary! {
+        "Type" => "Page", "Parent" => tree, "MediaBox" => vec![0.into(), 0.into(), 400.into(), 400.into()], "Contents" => body,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => one, "F2" => two } }
+    });
+    d.objects.insert(tree, dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into());
+    let root = d.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    d.trailer.set("Root", root);
+    let mut out = vec![];
+    d.save_to(&mut out).unwrap();
+    let mut doc = reopen(out);
+    let words = |d: &Doc| -> Vec<(String, f32)> {
+        objects(d, 0).objects.iter().filter_map(|o| if let ObjKind::Text { text, .. } = &o.kind { Some((text.clone(), o.rect[2].round())) } else { None }).collect()
+    };
+    assert_eq!(words(&doc), [("Cuaderno".to_string(), 96.0)]);
+    assert!(!objects(&doc, 0).can_encode(0, "Cuadros"), "la ese no está en ninguna");
+    doc.pages[0].edits.push(ObjEdit { text: Some("Cuerda rueda".into()), ..ObjEdit::new(0) });
+    let out = reopen(build(&doc, &all(&doc), &Options::default()).unwrap());
+    // Once letras de 12 puntos y un espacio de 5,4.
+    assert_eq!(words(&out), [("Cuerda rueda".to_string(), 137.0)]);
+}
+
 /// Un texto cambiado por otro más largo ocupa más lugar y se ve entero, aunque el original estuviera en un recorte justo.
 #[test]
 fn longer_text_grows_out_of_its_clip() {
