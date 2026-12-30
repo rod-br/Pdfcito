@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Pdfcito
+GenericName=Editor de PDF
+Comment=Editar, convertir y firmar PDFs e imágenes
+Exec=pdfcito %F
+Icon=pdfcito
+Terminal=false
+Categories=Office;Viewer;
+Keywords=pdf;firmar;unir;convertir;imagen;heic;
+MimeType=application/x-pdfcito;application/pdf;image/png;image/jpeg;image/webp;image/heic;image/heif;image/avif;image/jxl;image/tiff;image/bmp;image/gif;image/svg+xml;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.oasis.opendocument.text;application/rtf;text/markdown;
+StartupWMClass=pdfcito

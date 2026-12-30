@@ -35,6 +35,8 @@
 
 Rust puro · interfaz propia con egui · Linux y Windows · sin internet, sin cuentas
 
+**Descargar para [Windows](https://github.com/rod-br/Pdfcito/releases/latest/download/Pdfcito-Windows-instalador.exe) · [Debian, Ubuntu y Mint](https://github.com/rod-br/Pdfcito/releases/latest/download/Pdfcito-Linux.deb) · [otro Linux](https://github.com/rod-br/Pdfcito/releases/latest/download/Pdfcito-Linux.tar.gz)**
+
 </div>
 
 ![Abrís, exportás y Cito se come el PDF](docs/portada.gif)
@@ -105,7 +107,7 @@ En tanda, con antes y después sobre la misma foto y el peso final medido de ver
 
 ## Entra en cualquier ventana
 
-De pantalla completa a media pantalla o una tirita al costado: los paneles se pliegan y la hoja se queda en su lugar.
+De pantalla completa a media pantalla o una tirita al costado: los paneles se pliegan y la hoja se queda en su lugar. La próxima vez se abre como la dejaste.
 
 ![Cambiar de tema y achicar la ventana](docs/tema.gif)
 
@@ -136,7 +138,16 @@ No hace falta crear nada: abrís, tocás y exportás. Si querés llevarte el tra
 
 ## Instalar
 
-Cada compilación deja los ejecutables de Linux y Windows en la pestaña **Actions**. Es un solo archivo, con las fuentes adentro.
+| | Archivo | Cómo se usa |
+|---|---|---|
+| **Windows** 10 y 11 | [Pdfcito-Windows-instalador.exe](https://github.com/rod-br/Pdfcito/releases/latest/download/Pdfcito-Windows-instalador.exe) | Doble clic. No pide permiso de administrador |
+| | [Pdfcito-Windows-portable.zip](https://github.com/rod-br/Pdfcito/releases/latest/download/Pdfcito-Windows-portable.zip) | Sin instalar: descomprimís y abrís |
+| **Debian, Ubuntu, Mint** | [Pdfcito-Linux.deb](https://github.com/rod-br/Pdfcito/releases/latest/download/Pdfcito-Linux.deb) | Doble clic, o `sudo apt install ./Pdfcito-Linux.deb` |
+| **Otras distribuciones** | [Pdfcito-Linux.tar.gz](https://github.com/rod-br/Pdfcito/releases/latest/download/Pdfcito-Linux.tar.gz) | Descomprimís y corrés `./instalar.sh`. Con `./instalar.sh quitar` se va |
+
+- **Windows puede avisar que no conoce el programa**, porque no lleva una firma comercial: *Más información* y *Ejecutar de todas formas*. Las sumas de cada descarga están en [SHA256SUMS.txt](https://github.com/rod-br/Pdfcito/releases/latest/download/SHA256SUMS.txt).
+- Dibuja con la placa de video: necesita OpenGL 2.1 o más nuevo, que viene con el controlador.
+- En Linux anda con Wayland y con X11, desde Ubuntu 22.04, Debian 12 o Fedora 36. Para elegir archivos usa el cuadro del escritorio y, si no hay, `zenity`.
 
 Para compilarlo vos hacen falta [Rust](https://rustup.rs) y [NASM](https://nasm.us) (`sudo apt install nasm` o `winget install nasm`, con su carpeta en el PATH):
 
@@ -146,13 +157,13 @@ cd Pdfcito
 cargo run --release
 ```
 
-En Linux, `paquete/instalar.sh` lo suma al menú de aplicaciones cuando está junto al ejecutable y al ícono, como en la descarga.
+`paquete/armar.sh` arma el instalador, el `.deb` y los comprimidos. Antes de cada publicación, el CI los instala, los usa y los desinstala en Windows y en Linux.
 
 ## Atajos
 
 | Tecla | Qué hace |
 |---|---|
-| <kbd>Ctrl</kbd> <kbd>O</kbd> · <kbd>S</kbd> · <kbd>E</kbd> | Abrir, guardar proyecto, exportar |
+| <kbd>Ctrl</kbd> <kbd>O</kbd> · <kbd>S</kbd> · <kbd>E</kbd> · <kbd>P</kbd> | Abrir, guardar proyecto, exportar, imprimir |
 | <kbd>Ctrl</kbd> <kbd>Z</kbd> · <kbd>Y</kbd> | Deshacer, rehacer |
 | <kbd>Ctrl</kbd> <kbd>C</kbd> · <kbd>X</kbd> · <kbd>V</kbd> · <kbd>D</kbd> | Copiar, cortar, pegar, duplicar |
 | <kbd>Ctrl</kbd> <kbd>Mayús</kbd> <kbd>C</kbd> | Copiar como imagen |
@@ -176,6 +187,7 @@ Al arrastrar, <kbd>Mayús</kbd> mantiene la dirección o la proporción, <kbd>Al
 - **Índice y enlaces internos** del PDF original no pasan al exportado. Los enlaces web sí.
 - **Volver a exportar un PDF con firma digital** invalida esa firma, como en cualquier editor.
 - **SVG** entra como imagen.
+- **Imprimir** abre el PDF en tu lector de siempre, y de ahí sale a la impresora.
 - **Certificado propio**: prueba que el archivo no cambió, no quién sos. Para valor legal usá el `.p12` de una entidad certificante. Sólo RSA.
 
 ## Por dentro
@@ -202,6 +214,8 @@ Al arrastrar, <kbd>Mayús</kbd> mantiene la dirección o la proporción, <kbd>Al
      ├── cat          el gato: poses, caras y cola
      ├── cito         qué hace cuando nadie lo mira
      ├── stage        las escenas de espera
+     ├── ask          cuadros para elegir archivos
+     ├── wayland      soltar y pegar en Wayland
      └── widgets      resortes, botones y paneles
 ```
 

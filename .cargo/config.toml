@@ -1,0 +1,3 @@
+# El .exe lleva adentro el runtime de Visual C++: en un Windows recién instalado no está.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
