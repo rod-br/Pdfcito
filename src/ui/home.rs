@@ -28,7 +28,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.set_width(w);
                 ui.spacing_mut().item_spacing = Vec2::splat(gap);
                 // Ancho: los atajos al costado. Medio: abajo, de a dos. Angosto: en fila india.
-                if w >= 800.0 {
+                if w >= 846.0 {
                     let side = 288.0;
                     let h = 360.0;
                     ui.horizontal_top(|ui| {
@@ -72,9 +72,11 @@ fn hero(app: &mut App, ui: &mut Ui, size: Vec2, view: Rect) {
     let stacked = size.x < 540.0;
     let clip = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
     // Con poco ancho Cito va arriba y el texto abajo; si no, uno al lado del otro.
-    let tall = if stacked { 150.0 } else { 178.0 };
-    let feet = if stacked { pos2(r.center().x, r.top() + 216.0) } else { pos2(r.right() - (size.x * 0.29).max(172.0), r.bottom() - 108.0) };
+    let tall = if stacked { 150.0 } else { egui::lerp(138.0..=178.0, ((size.x - 540.0) / 200.0).clamp(0.0, 1.0)) };
     let k = tall / TALL;
+    let feet = if stacked { pos2(r.center().x, r.top() + 216.0) } else { pos2(r.right() - size.x * 0.29, r.bottom() - 182.0 * k) };
+    // Los papelitos se abren hasta donde hay lugar, sin pisar el borde ni el texto.
+    let spread = tall.min(r.right() - feet.x - 34.0);
     let calm = theme::calm();
     let t = if calm { 0.0 } else { ui.input(|i| i.time) as f32 };
 
@@ -90,7 +92,7 @@ fn hero(app: &mut App, ui: &mut Ui, size: Vec2, view: Rect) {
         let f = i as f32;
         let a = appear(ui.ctx(), Id::unique(("formato", i)), 0.15 + f * 0.07, 0.7);
         let bob = vec2((t * 0.7 + f * 1.7).cos() * 4.0, (t * 0.95 + f * 2.1).sin() * 6.0);
-        let at = feet + vec2(near(x), near(y)) * tall * a - vec2(0.0, tall * 0.1) + bob;
+        let at = feet + vec2(near(x) * spread, near(y) * tall) * a - vec2(0.0, tall * 0.1) + bob;
         let turn = x.signum() * 0.13 + (t * 0.8 + f).sin() * 0.05 + (1.0 - a) * x.signum() * 1.2;
         props::sheet(&mut pen, &clip, &Frame::new(at, 0.47 * a.max(0.01)).turn(turn), &Sheet { tag, color, lines: 2, ..Default::default() });
     }
@@ -111,7 +113,7 @@ fn hero(app: &mut App, ui: &mut Ui, size: Vec2, view: Rect) {
 
     let a = appear(ui.ctx(), Id::unique("cartel-texto"), 0.1, 0.6);
     let up = (1.0 - a) * 14.0;
-    let (x, wide) = if stacked { (r.center().x, size.x - 44.0) } else { (r.left() + 38.0, (feet.x - tall * 1.12 - r.left() - 38.0).max(200.0)) };
+    let (x, wide) = if stacked { (r.center().x, size.x - 44.0) } else { (r.left() + 38.0, feet.x - spread - 34.0 - r.left() - 38.0) };
     let big = if stacked { 26.0 } else { (wide / 7.0).clamp(25.0, 46.0) };
     let job = |t: &str, f: egui::FontId, c: Color32, lh: f32| {
         let mut j = egui::text::LayoutJob::single_section(t.into(), egui::TextFormat { font_id: f, color: c.gamma_multiply(a), line_height: Some(lh), ..Default::default() });
@@ -121,7 +123,7 @@ fn hero(app: &mut App, ui: &mut Ui, size: Vec2, view: Rect) {
     };
     // Partido a mano para que no quede una palabra sola.
     let title = job(if stacked && wide > 310.0 { "Soltá tus archivos acá" } else { "Soltá tus\narchivos acá" }, theme::display(big), p.ink, big * 1.06);
-    let sub = job("Los abro, los junto y los convierto. Nada sale de tu compu.", theme::body(14.5), mix(p.muted, line, 0.15), 21.0);
+    let sub = job("Los abro, los junto y los convierto.\nNada sale de tu compu.", theme::body(14.5), mix(p.muted, line, 0.15), 21.0);
     let total = title.size().y + sub.size().y + 12.0 + 22.0 + 36.0;
     let mut y = if stacked { r.bottom() - 26.0 - total } else { r.center().y - total / 2.0 };
     for (g, gap) in [(title, 12.0), (sub, 22.0)] {

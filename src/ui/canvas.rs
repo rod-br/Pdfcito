@@ -130,7 +130,7 @@ pub struct Canvas {
     pub mode: Mode,
     pub tool: Tool,
     pub style: ToolStyle,
-    pub stamp: Option<(Kind, Vec2)>,
+    pub stamp: Option<Element>,
     /// Hoja donde está lo elegido.
     pub on: u64,
     pub sel: Vec<Sel>,
@@ -492,6 +492,11 @@ impl Canvas {
     pub fn place(&self, p: &Page) -> Option<Tf> {
         self.views.get(&p.id).map(|v| self.tf_of(v, p.size))
     }
+    /// El centro de lo que se ve de una hoja, en puntos de la hoja.
+    pub fn heart(&self, p: &Page) -> Vec2 {
+        let seen = self.place(p).map(|tf| (tf, Rect::from_points(&tf.quad(tf.page(), 0.0)).intersect(self.view))).filter(|(_, r)| r.is_positive());
+        seen.map_or(vec2(p.size.0, p.size.1) / 2.0, |(tf, r)| tf.back(r.center()))
+    }
 
     fn camera(&mut self, ui: &Ui, resp: &egui::Response, doc: &Doc) {
         let ctx = ui.ctx();
@@ -677,6 +682,8 @@ impl Canvas {
                 }
             }
         }
+        // La foto que se está por ubicar se tiene que ver antes de soltarla.
+        if let (Some(e), Some(i)) = (&self.stamp, visible.first()) { self.art.want(e, snap, tfs[*i].k * ppp, i + 1, total, pass, side, &mut want) }
         for i in order {
             let Some(p) = doc.pages.get(i) else { continue };
             let k = tfs[i].k / self.zoom * self.zoom_to * ppp;

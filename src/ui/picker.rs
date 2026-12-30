@@ -212,7 +212,7 @@ pub fn overlay(ctx: &egui::Context) {
     let a = appear(ctx, id.with("t"), 0.0, 0.28);
     let r = 58.0 * a.max(0.05);
     // La lupa sigue al puntero por arriba, y se corre si no entra.
-    let to = pos2(m.x.clamp(full.left() + 70.0, full.right() - 70.0), if m.y - 96.0 < full.top() + 64.0 { m.y + 96.0 } else { m.y - 96.0 });
+    let to = pos2(m.x.clamp(full.left() + 70.0, full.right() - 70.0), if m.y - 112.0 < full.top() + 64.0 { m.y + 112.0 } else { m.y - 112.0 });
     let at = pos2(spring(ctx, id.with("x"), to.x, 40.0, 0.1), spring(ctx, id.with("y"), to.y, 40.0, 0.1));
     let p = ui.painter();
     let c = blend::loupe(p, m, at, r, 9.0);

@@ -16,7 +16,7 @@ enum At {
 }
 
 /// Consejos. El orden no se toca: los ya dichos se recuerdan por número.
-const TIPS: [(At, &str); 44] = [
+const TIPS: [(At, &str); 47] = [
     (At::Home, "Soltá varios archivos juntos y te los uno en un solo PDF."),
     (At::Home, "También abro Word, Excel, Markdown y fotos. No soy delicado."),
     (At::Home, "Lo último que hiciste te espera acá abajo, tal como lo dejaste."),
@@ -61,6 +61,9 @@ const TIPS: [(At, &str); 44] = [
     (At::Any, "Si te tapo algo, arrastrame a otro lado."),
     (At::Any, "Pasame el puntero por la cabeza. Dale."),
     (At::Any, "Con clic derecho me mandás a dormir, a jugar o a callar."),
+    (At::Home, "Copiá una foto o un archivo donde sea y pegalo acá con Ctrl+V."),
+    (At::Edit, "¿Sacaste una captura? Ctrl+V y queda pegada en la hoja."),
+    (At::Sel, "Ctrl+Mayús+C copia esto como imagen, para pegarlo en un mail o un chat."),
 ];
 
 const JOKES: [&str; 48] = [

@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 pub enum Cmd {
     Cut,
     Copy,
+    /// Lo elegido, o la hoja entera, como imagen para otros programas.
+    Shot,
     Paste,
     Duplicate,
     Delete,
@@ -42,20 +44,31 @@ struct Clip {
     groups: Vec<Group>,
     assets: BTreeMap<u32, Arc<Asset>>,
     sources: BTreeMap<u32, Arc<Source>>,
+    /// Lo que quedó en el portapapeles del sistema: si vuelve igual, la copia es ésta.
+    text: String,
     from: u64,
     times: u32,
 }
 thread_local! {
     static CLIP: RefCell<Clip> = RefCell::default();
 }
-/// Texto que queda en el portapapeles del sistema para reconocer una copia propia.
+/// Lo que ven otros programas cuando lo copiado no tiene texto.
 const MARK: &str = "Pdfcito: capas copiadas";
+
+/// Adónde va la imagen que sale de juntar capas.
+#[derive(Clone, Copy, PartialEq)]
+enum To {
+    Layer,
+    File,
+    Clipboard,
+}
 
 impl Cmd {
     pub fn look(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Cmd::Cut => (ic::SCISSORS, "Cortar", "Ctrl+X"),
             Cmd::Copy => (ic::COPY_SIMPLE, "Copiar", "Ctrl+C"),
+            Cmd::Shot => (ic::CAMERA, "Copiar como imagen", "Ctrl+Mayús+C"),
             Cmd::Paste => (ic::CLIPBOARD, "Pegar", "Ctrl+V"),
             Cmd::Duplicate => (ic::COPY, "Duplicar", "Ctrl+D"),
             Cmd::Delete => (ic::TRASH, "Borrar", "Supr"),
@@ -113,14 +126,14 @@ impl Editor {
             }
         };
         match c {
-            Cmd::Paste => CLIP.with_borrow(|c| !c.els.is_empty()),
-            Cmd::All => true,
+            Cmd::Paste | Cmd::All => true,
             Cmd::Write => text().0,
             Cmd::Box => text().1,
             Cmd::Ungroup => self.chosen().iter().any(|e| e.group != 0),
             Cmd::Group => any && self.whole_group().is_none(),
             Cmd::Loosen => !self.objs().is_empty(),
-            Cmd::Flatten | Cmd::SavePng => any && !self.chosen().iter().any(|e| matches!(e.kind, Kind::Adjust { .. } | Kind::Redact)),
+            Cmd::Shot if !any => true,
+            Cmd::Flatten | Cmd::SavePng | Cmd::Shot => any && !self.chosen().iter().any(|e| matches!(e.kind, Kind::Adjust { .. } | Kind::Redact)),
             Cmd::Everywhere => self.doc.pages.len() > 1 && !self.chosen().is_empty() && self.objs().is_empty(),
             Cmd::Rename => self.canvas.only().is_some() || self.whole_group().is_some(),
             Cmd::Reset => page.is_some_and(|p| self.objs().iter().any(|o| p.edit(*o).is_some_and(|e| !e.is_noop()))),
@@ -136,9 +149,10 @@ impl Editor {
         let at = canvas.page_of(doc);
         let changed = match (c, at) {
             (Cmd::All, _) => { self.pick_all(); false }
-            (Cmd::Paste, _) => { self.paste_clip(); false }
-            (Cmd::Copy, _) => { self.copy(); ctx.copy_text(MARK.into()); false }
-            (Cmd::Cut, _) => { self.copy(); ctx.copy_text(MARK.into()); self.canvas.delete(&mut self.doc) }
+            // El sistema contesta en el cuadro siguiente, con lo último que se haya copiado en cualquier programa.
+            (Cmd::Paste, _) => { ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste); ctx.request_repaint(); false }
+            (Cmd::Copy, _) => { ctx.copy_text(self.copy()); false }
+            (Cmd::Cut, _) => { ctx.copy_text(self.copy()); self.canvas.delete(&mut self.doc) }
             (Cmd::Duplicate, _) => canvas.duplicate(doc, 14.0),
             (Cmd::Delete, _) => canvas.delete(doc),
             (Cmd::Align(s), _) => canvas.align(doc, s),
@@ -208,8 +222,9 @@ impl Editor {
                 true
             }
             (Cmd::Rename, _) => { self.start_rename(); false }
-            (Cmd::Flatten, Some(i)) => { self.flatten(i, false); false }
-            (Cmd::SavePng, Some(i)) => { self.flatten(i, true); false }
+            (Cmd::Flatten, Some(i)) => { self.merge(i, To::Layer); false }
+            (Cmd::SavePng, Some(i)) => { self.merge(i, To::File); false }
+            (Cmd::Shot, at) => { self.merge(at.unwrap_or_else(|| self.focus_page()), To::Clipboard); false }
             _ => false,
         };
         if changed { self.touch() }
@@ -226,9 +241,13 @@ impl Editor {
         self.canvas.select(id, v);
     }
 
-    fn copy(&mut self) {
-        let Some(i) = self.canvas.page_of(&self.doc) else { return };
+    /// Guarda lo elegido y devuelve lo que va al portapapeles del sistema: el texto, si todo lo es.
+    fn copy(&mut self) -> String {
+        let Some(i) = self.canvas.page_of(&self.doc) else { return MARK.into() };
         let p = &self.doc.pages[i];
+        let mut words: Vec<_> = self.canvas.sel.iter().map(|s| Some((self.canvas.sel_rect(p, *s)?.0, self.canvas.words(p, *s)?))).collect::<Option<_>>().unwrap_or_default();
+        words.sort_by(|(a, _), (b, _)| (a[1].round(), a[0]).partial_cmp(&(b[1].round(), b[0])).unwrap());
+        let text = if words.is_empty() { MARK.into() } else { words.into_iter().map(|w| w.1).collect::<Vec<_>>().join("\n") };
         let ids = self.canvas.ids();
         let mut els: Vec<Element> = self.canvas.sel.iter().filter_map(|s| if let Sel::Obj(o) = s { self.canvas.piece(p, *o) } else { None }).collect();
         els.extend(p.elements.iter().filter(|e| ids.contains(&e.id)).cloned());
@@ -240,7 +259,8 @@ impl Editor {
                 _ => {}
             }
         }
-        CLIP.set(Clip { els, groups: p.groups.clone(), assets, sources, from: p.id, times: 0 });
+        CLIP.set(Clip { els, groups: p.groups.clone(), assets, sources, text: text.clone(), from: p.id, times: 0 });
+        text
     }
 
     fn paste_clip(&mut self) {
@@ -296,8 +316,15 @@ impl Editor {
         self.canvas.select(page.0, sel);
         self.touch();
     }
+    /// Dónde poner algo de ese tamaño para que quede a la vista y adentro de la hoja.
+    fn spot(&self, i: usize, w: f32, h: f32) -> [f32; 4] {
+        let p = &self.doc.pages[i];
+        let c = self.canvas.heart(p);
+        [(c.x - w / 2.0).clamp(0.0, (p.size.0 - w).max(0.0)), (c.y - h / 2.0).clamp(0.0, (p.size.1 - h).max(0.0)), w, h]
+    }
     /// Lo que llega del portapapeles: capas propias, texto o una imagen.
     pub(super) fn paste_event(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() { return }
         let (text, image) = ctx.input(|i| (
             i.events.iter().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }),
             i.events.iter().find_map(|e| if let egui::Event::PasteImage(t) = e { Some(t.clone()) } else { None }),
@@ -310,21 +337,24 @@ impl Editor {
                     let i = self.focus_page();
                     let (w, h) = self.doc.pages[i].size;
                     let k = (w * 0.7 / a.w as f32).min(h * 0.7 / a.h as f32).min(0.75);
-                    let (iw, ih) = (a.w as f32 * k, a.h as f32 * k);
+                    let (r, name) = (self.spot(i, a.w as f32 * k, a.h as f32 * k), a.name.clone());
                     let asset = self.doc.add_asset(a);
-                    self.add(Element::new(0, [(w - iw) / 2.0, (h - ih) / 2.0, iw, ih], Kind::Image { asset }));
+                    self.add(Element { name, ..Element::new(0, r, Kind::Image { asset }) });
                 }
                 Err(e) => self.fail(e),
             }
             return;
         }
         let Some(t) = text.filter(|t| !t.trim().is_empty()) else { return };
-        if t == MARK { return self.run(Cmd::Paste, ctx) }
+        if CLIP.with_borrow(|c| !c.els.is_empty() && c.text.trim() == t.trim()) { return self.paste_clip() }
+        if t == MARK { return self.say("Esas capas se copiaron en otra ventana") }
         let style = self.canvas.style.text.clone();
-        let (pw, _) = self.doc.pages[self.focus_page()].size;
+        let i = self.focus_page();
+        let (pw, _) = self.doc.pages[i].size;
         let w = (docfonts::width(&docfonts::face(&style.font), style.size, t.lines().max_by_key(|l| l.len()).unwrap_or_default()) + 6.0).min(pw * 0.7);
         let h = export::text_height(&style, &t, w);
-        self.add(Element::new(0, [(pw - w) / 2.0, 90.0, w, h], Kind::Text { text: t, style }));
+        let r = self.spot(i, w, h);
+        self.add(Element::new(0, r, Kind::Text { text: t, style }));
     }
     /// Suma una capa arriba de todo en la hoja actual y la deja elegida.
     pub fn add(&mut self, e: Element) {
@@ -336,25 +366,35 @@ impl Editor {
         self.touch();
     }
 
-    /// Dibuja lo elegido en una imagen: la guarda aparte o reemplaza a las capas.
-    fn flatten(&mut self, i: usize, save: bool) {
+    /// Dibuja lo elegido, o la hoja entera si no hay nada, en una sola imagen.
+    fn merge(&mut self, i: usize, to: To) {
         let p = &self.doc.pages[i];
         let (n, total) = (i + 1, self.doc.pages.len());
         let objs: Vec<Element> = self.objs().into_iter().filter_map(|o| self.canvas.piece(p, o)).collect();
         let mut els: Vec<Element> = objs.into_iter().chain(self.chosen().into_iter().cloned()).collect();
-        let Some(r) = els.iter().map(|e| {
+        let r = els.iter().map(|e| {
             let s = e.shadow.map_or(0.0, |s| s.blur * 2.2 + s.dx.abs().max(s.dy.abs()));
             grow(hull(e.rect, e.angle), e.bleed().min(24.0) + s)
-        }).reduce(unite) else { return };
+        }).reduce(unite).unwrap_or([0.0, 0.0, p.size.0, p.size.1]);
         for e in &mut els { if let Kind::Text { text, .. } = &mut e.kind { *text = expand(text, n, total) } }
         let (doc, page, was) = (self.doc.clone(), p.id, self.canvas.sel.clone());
         let name = if let [e] = &els[..] { e.title() } else { format!("{} capas", els.len()) };
-        let scale = (300.0 / 72.0f32).min(5000.0 / r[2].max(r[3]).max(1.0));
+        // Para un mail o un chat alcanza con menos puntos que para guardar.
+        let (dpi, most) = if to == To::Clipboard { (200.0, 2400.0) } else { (300.0, 5000.0) };
+        let scale = (dpi / 72.0f32).min(most / r[2].max(r[3]).max(1.0));
         self.ask(move |app, _| {
             app.jobs.run(move || {
-                let res = render::merged(&doc, &els, r, scale).and_then(|i| images::encode(&i.into(), images::Format::Png, 100));
+                let img = if els.is_empty() { render::full(&doc, i, scale) } else { render::merged(&doc, &els, r, scale) };
+                if to == To::Clipboard {
+                    let img = img.map(|i| egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &i));
+                    return Box::new(move |app: &mut App, ctx: &egui::Context| match img {
+                        Ok(i) => { ctx.copy_image(i); app.cito.react(Act::Flash); app.say("Copiado como imagen") }
+                        Err(e) => app.failed(e),
+                    })
+                }
+                let res = img.and_then(|i| images::encode(&i.into(), images::Format::Png, 100));
                 Box::new(move |app: &mut App, _: &egui::Context| match res {
-                    Ok(b) if save => app.pick_save(&name, "png", move |app, ctx, path| match store::write_safe(&path, &b) { Ok(()) => app.done(ctx, "Imagen lista", Some(path)), Err(e) => app.failed(e) }),
+                    Ok(b) if to == To::File => app.pick_save(&name, "png", move |app, ctx, path| match store::write_safe(&path, &b) { Ok(()) => app.done(ctx, "Imagen lista", Some(path)), Err(e) => app.failed(e) }),
                     Ok(b) => match (import::asset(name.clone(), b, "png"), &mut app.ed) {
                         (Ok(a), Some(ed)) => ed.swap(page, &was, a, name, r),
                         (Err(e), _) => app.failed(e),
@@ -435,15 +475,15 @@ mod tests {
         let asset = e.doc.add_asset(Asset { name: "f".into(), w: 4, h: 4, bytes: Arc::new(vec![1]) });
         e.add(Element::new(0, [20.0, 20.0, 40.0, 40.0], Kind::Image { asset }));
         e.run(Cmd::Copy, &ctx);
-        e.run(Cmd::Paste, &ctx);
+        e.paste_clip();
         assert_eq!(e.doc.pages[0].elements.last().unwrap().rect[0], 34.0, "en la misma hoja sale corrida");
         assert_eq!(e.doc.assets.len(), 1);
         e.canvas.clear();
         e.canvas.current = 1;
-        e.run(Cmd::Paste, &ctx);
+        e.paste_clip();
         assert_eq!(e.doc.pages[1].elements.last().unwrap().rect[0], 20.0, "en otra hoja, en el mismo lugar");
-        let (mut other, ctx) = ed();
-        other.run(Cmd::Paste, &ctx);
+        let (mut other, _) = ed();
+        other.paste_clip();
         assert_eq!(other.doc.assets.len(), 1, "la foto viaja con la capa");
         let Kind::Image { asset } = other.doc.pages[0].elements.last().unwrap().kind else { panic!() };
         assert!(other.doc.assets.contains_key(&asset));

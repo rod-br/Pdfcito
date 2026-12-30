@@ -338,10 +338,10 @@ impl Canvas {
             }
             (Tool::Stamp, Some(i)) => {
                 self.tool = Tool::Select;
-                let Some((kind, size)) = self.stamp.take() else { return false };
-                let (b, id) = (tfs[i].back(m), doc.id());
+                let Some(e) = self.stamp.take() else { return false };
+                let (b, id, [_, _, w, h]) = (tfs[i].back(m), doc.id(), e.rect);
                 let p = &mut doc.pages[i];
-                p.elements.push(Element { angle: up(p), ..Element::new(id, [b.x - size.x / 2.0, b.y - size.y / 2.0, size.x, size.y], kind) });
+                p.elements.push(Element { id, angle: up(p), rect: [b.x - w / 2.0, b.y - h / 2.0, w, h], ..e });
                 let page = p.id;
                 self.select(page, vec![Sel::El(id)]);
                 true
@@ -923,12 +923,12 @@ impl Canvas {
         }
         let Some(m) = pointer else { return };
         let here = visible.iter().copied().find(|i| doc.pages.get(*i).is_some_and(|p| over(p, &tfs[*i], m)));
-        if let (Tool::Stamp, Some((kind, size)), Some(i)) = (self.tool, &self.stamp, here) {
+        if let (Tool::Stamp, Some(e), Some(i)) = (self.tool, &self.stamp, here) {
             // Flota pegado al puntero, apenas inclinado hacia donde va.
             let v = ui.input(|i| i.pointer.velocity().x);
             let lean = crate::ui::widgets::spring(ctx, Id::unique("sello-vaiven"), (v * 0.00025).clamp(-0.25, 0.25), 14.0, 0.5);
-            let tf = Tf { c: m, size: (size.x, size.y), k: tfs[i].k * 1.03, ang: lean };
-            Brush { art: &self.art, fonts, n: i + 1, total, moving: true }.layer(paint, tf, &Element::new(1, [0.0, 0.0, size.x, size.y], kind.clone()), Blend::Normal, 0.85);
+            let tf = Tf { c: m, size: (e.rect[2], e.rect[3]), k: tfs[i].k * 1.03, ang: lean };
+            Brush { art: &self.art, fonts, n: i + 1, total, moving: true }.layer(paint, tf, e, Blend::Normal, 0.85);
         }
         if let (Tool::Eraser | Tool::Pen, Some(i)) = (self.tool, here) {
             let r = (if self.tool == Tool::Eraser { self.style.eraser } else { self.style.width }) * tfs[i].k / 2.0;

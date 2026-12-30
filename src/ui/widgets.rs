@@ -399,7 +399,8 @@ pub fn fold(ui: &mut Ui, key: Id, t: f32, add: impl FnOnce(&mut Ui)) {
 /// Renglón de un menú, con su ícono y su atajo.
 pub fn item(ui: &mut Ui, glyph: &str, text: &str, keys: &str, on: bool) -> bool {
     let p = pal();
-    let w = ui.available_width().max(ui.painter().layout_no_wrap(text.into(), body(14.0), p.ink).size().x + 62.0 + if keys.is_empty() { 0.0 } else { keys.len() as f32 * 7.0 + 16.0 });
+    let long = |t: &str, s: f32| ui.painter().layout_no_wrap(t.into(), body(s), p.ink).size().x;
+    let w = ui.available_width().max(long(text, 14.0) + 42.0 + if keys.is_empty() { 0.0 } else { long(keys, 12.0) + 14.0 });
     let (r, resp) = ui.allocate_exact_size(vec2(w, 30.0), if on { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, text));
     let h = spring(ui.ctx(), resp.id.with("h"), (resp.hovered() && on) as u8 as f32, 34.0, 0.0);

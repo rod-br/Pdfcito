@@ -388,7 +388,7 @@ impl Play {
         } else if t < up {
             let x = (t - 0.9) / BEAT;
             let f = x.fract();
-            let (a, b, s) = if x as u32 % 2 == 0 { (R, L, -1.0) } else { (L, R, 1.0) };
+            let (a, b, s) = if (x as u32).is_multiple_of(2) { (R, L, -1.0) } else { (L, R, 1.0) };
             (lerp(a, b, f) - vec2(0.0, 230.0 * f * (1.0 - f)), s * f * 5.0)
         } else if t < up + 0.8 {
             // Se le va para arriba.

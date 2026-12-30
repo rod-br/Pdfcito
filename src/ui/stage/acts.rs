@@ -283,7 +283,7 @@ impl Show {
         let plate = -46.0 + 5.0 * soft;
         let sag = (12.0 * on + 13.0 * soft) * squash.max(0.3);
         let feet = vec2(0.0, plate - h - air + sag * 0.72);
-        let big = z >= 0.0 && z < 0.5;
+        let big = (0.0..0.5).contains(&z);
 
         if z > self.lead() {
             let mut pen = s.pen();
@@ -409,7 +409,7 @@ impl Show {
             }
             let f = part(u, 0.5, 0.95);
             if f > 0.0 && f < 1.0 {
-                fx::glow(&s.p, at, 280.0 * s.k * (0.55 + 0.6 * ease(f)), Color32::from_rgb(255, 250, 224).gamma_multiply(1.0 - f));
+                fx::glow(s.p, at, 280.0 * s.k * (0.55 + 0.6 * ease(f)), Color32::from_rgb(255, 250, 224).gamma_multiply(1.0 - f));
                 rays(&mut pen, at, (58.0 * s.k, 104.0 * s.k), (-PI, PI * 0.8), 10, f, s.mark);
             }
             pen.flush(s.p);

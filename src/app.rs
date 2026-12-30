@@ -4,6 +4,7 @@ use crate::core::import::{self, Loaded};
 use crate::core::model::*;
 use crate::core::store::{self, Recent, Settings};
 use crate::ui::cito::{Act, Cito, Place, Seat};
+use crate::ui::canvas::Mode;
 use crate::ui::convert::Convert;
 use crate::ui::dialogs::Dialog;
 use crate::ui::editor::Editor;
@@ -194,10 +195,32 @@ impl App {
         self.save_settings();
     }
 
-    /// Entrada única de archivos: soltados, elegidos o por línea de comandos.
+    /// Lo que se pega desde otros programas: archivos copiados o, si no hay hoja donde ponerla, una imagen suelta.
+    fn pasted(&mut self, ctx: &egui::Context) {
+        if self.busy.is_some() || self.dialog.is_some() || ctx.egui_wants_keyboard_input() { return }
+        let on_page = self.screen == Screen::Editor && self.ed.as_ref().is_some_and(|e| e.canvas.mode == Mode::Edit);
+        let (mut files, mut image) = (vec![], None);
+        ctx.input_mut(|i| i.events.retain(|e| match e {
+            egui::Event::Paste(t) => match pasted_files(t) { Some(f) => { files = f; false } None => true },
+            egui::Event::PasteImage(img) if !on_page => { image = Some(img.clone()); false }
+            _ => true,
+        }));
+        if let Some(img) = image {
+            self.jobs.run(move || {
+                let r = keep(&img);
+                Box::new(move |app: &mut App, ctx: &egui::Context| match r { Ok(p) => app.open(ctx, vec![p], Intent::Auto), Err(e) => app.failed(e) })
+            });
+        }
+        if files.is_empty() { return }
+        // Una foto sobre la hoja se ubica; lo demás entra como si se hubiera soltado.
+        let one = on_page && files.len() == 1 && import::is_image(&files[0]);
+        self.open(ctx, files, if one { Intent::Stamp } else { Intent::Auto });
+    }
+
+    /// Entrada única de archivos: soltados, elegidos, pegados o por línea de comandos.
     pub fn open(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, intent: Intent) {
         let mut files: Vec<PathBuf> = files.into_iter().flat_map(|f| if f.is_dir() { folder(&f) } else { vec![f] }).collect();
-        if let Some(f) = files.first() { self.remember_dir(&f.clone()) }
+        if let Some(f) = files.first().filter(|f| !f.starts_with(scratch())).cloned() { self.remember_dir(&f) }
         if let Some(i) = files.iter().position(|f| import::ext(f) == "pdfcito") {
             let f = files.swap_remove(i);
             return self.open_project(f.clone(), None, Some(f));
@@ -563,6 +586,7 @@ impl eframe::App for App {
             self.dialog = None;
             self.pending.extend(dropped);
         }
+        self.pasted(&ctx);
         self.keys(&ctx);
         if self.screen == Screen::Editor && self.ed.is_none() { self.screen = Screen::Home }
 
@@ -572,8 +596,10 @@ impl eframe::App for App {
         let flat = widgets::room(&ctx) == Room::Small;
         let side = if flat { 0.0 } else if widgets::room(&ctx) == Room::Medium { 70.0 } else { 78.0 };
         let low = if flat && self.screen != Screen::Editor { 58.0 } else { 0.0 };
-        let area = Rect::from_min_max(pos2(full.left() + side, full.top()), pos2(full.right(), full.bottom() - low));
-        if side > 0.0 { ui.float(egui::UiBuilder::new().max_rect(Rect::from_min_size(full.min, vec2(side, full.height()))), |ui| self.rail(ui, false)) }
+        // Si se quiere ver sólo la hoja, la columna también se va.
+        let away = side * self.ed.as_ref().filter(|_| self.screen == Screen::Editor).map_or(0.0, |e| e.bare(&ctx));
+        let area = Rect::from_min_max(pos2(full.left() + side - away, full.top()), pos2(full.right(), full.bottom() - low));
+        if side > away { ui.float(egui::UiBuilder::new().max_rect(Rect::from_min_size(full.min - vec2(away, 0.0), vec2(side, full.height()))), |ui| self.rail(ui, false)) }
         if low > 0.0 { ui.float(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(full.left(), area.bottom()), full.max)), |ui| self.rail(ui, true)) }
 
         // Cambio de pantalla: entra deslizando.
@@ -624,7 +650,39 @@ impl eframe::App for App {
             if store::pack(&ed.doc).and_then(|b| store::write_safe(&r.file(), &b)).is_ok() { self.set.touch(r) }
         }
         let _ = self.set.save();
+        let _ = std::fs::remove_dir_all(scratch());
     }
+}
+
+/// Carpeta de paso para lo que se pega. Se borra al salir.
+fn scratch() -> PathBuf { std::env::temp_dir().join(format!("pdfcito-{}", std::process::id())) }
+/// Una imagen pegada, como si fuera un archivo más.
+fn keep(img: &egui::ColorImage) -> Result<PathBuf, String> {
+    let mut px = image::RgbaImage::new(img.width() as u32, img.height() as u32);
+    px.pixels_mut().zip(img.pixels()).for_each(|(a, b)| a.0 = b.to_srgba_unmultiplied());
+    let b = crate::core::images::encode(&px.into(), crate::core::images::Format::Png, 100)?;
+    std::fs::create_dir_all(scratch()).msg("No pude guardar lo que pegaste")?;
+    let p = free_path(&scratch(), "Imagen pegada", "png");
+    std::fs::write(&p, b).msg("No pude guardar lo que pegaste")?;
+    Ok(p)
+}
+/// Los archivos copiados en el explorador llegan como texto: una ruta por renglón, a veces entre comillas o como `file://`.
+fn pasted_files(t: &str) -> Option<Vec<PathBuf>> {
+    let path = |l: &str| -> Option<PathBuf> {
+        let l = l.trim().trim_matches('"');
+        let Some(url) = l.strip_prefix("file://") else { return Some(l.into()) };
+        let mut out = vec![];
+        let mut b = url.bytes();
+        while let Some(c) = b.next() {
+            out.push(if c == b'%' { u8::from_str_radix(std::str::from_utf8(&[b.next()?, b.next()?]).ok()?, 16).ok()? } else { c });
+        }
+        let s = String::from_utf8(out).ok()?;
+        // En Windows, `file:///C:/…`.
+        Some(if s.as_bytes().get(2) == Some(&b':') { s[1..].into() } else { s.into() })
+    };
+    if t.len() > 200_000 { return None }
+    let v: Vec<PathBuf> = t.lines().filter(|l| !l.trim().is_empty()).map(path).collect::<Option<_>>()?;
+    (!v.is_empty() && v.iter().all(|p| p.is_absolute() && p.exists())).then_some(v)
 }
 
 /// Nombre de archivo que entra en `n` letras: se corta en el medio y se conserva el final, con su extensión.
@@ -651,3 +709,23 @@ fn reveal(p: &std::path::Path) -> Result<(), String> {
     c.arg(p).spawn().map(|_| ()).msg("No pude abrirlo")
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_files_come_as_text() {
+        let dir = std::env::temp_dir().join(format!("pdfcito-prueba-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("dos hojas.pdf"), dir.join("montaña.png"));
+        for f in [&a, &b] { std::fs::write(f, "x").unwrap() }
+        let (sa, sb) = (a.display().to_string(), b.display().to_string());
+        assert_eq!(pasted_files(&format!("{sa}\n{sb}\n")), Some(vec![a.clone(), b.clone()]));
+        assert_eq!(pasted_files(&format!("\"{sa}\"")), Some(vec![a.clone()]), "Windows copia la ruta entre comillas");
+        let url = |s: &str| format!("file://{}{}", if s.starts_with('/') { "" } else { "/" }, s.replace('\\', "/").replace(' ', "%20").replace('ñ', "%C3%B1"));
+        assert_eq!(pasted_files(&format!("{}\n{}", url(&sa), url(&sb))), Some(vec![a, b]));
+        for t in ["", "hola", "Entradas en la puerta\ndesde las 19 h", "file:///no/existe.pdf", "file://%", "relativa.pdf"] { assert_eq!(pasted_files(t), None, "{t}") }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

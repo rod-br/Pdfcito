@@ -4,7 +4,7 @@ use super::draw;
 use super::stage::{Kind as Does, Show};
 use super::editor::parse_ranges;
 use super::theme::{self, mix, pal};
-use super::widgets::{self, Look, spring};
+use super::widgets::{self, Float, Look, spring};
 use crate::app::{App, Intent, Screen};
 use crate::core::export::{self, Options};
 use crate::core::fonts as docfonts;
@@ -14,7 +14,7 @@ use crate::core::store::{self, Signature};
 use crate::core::{Msg, Res, import, render, sign};
 use eframe::egui::{self, Align2, Color32, Id, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use egui_phosphor::regular as ic;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -137,6 +137,9 @@ fn shake(ctx: &egui::Context) -> f32 {
 pub fn show(app: &mut App, ui: &Ui) {
     let ctx = ui.ctx().clone();
     let a = spring(&ctx, Id::unique("modal"), app.dialog.is_some() as u8 as f32, 20.0, 0.0);
+    let (top, open) = (Id::unique("modal-abre"), app.dialog.is_some());
+    // Cada vez que se abre, arranca desde arriba.
+    let fresh = ctx.data_mut(|d| !std::mem::replace(d.get_temp_mut_or_default::<bool>(top), open));
     let Some(mut d) = app.dialog.take() else { return };
     let r = ctx.content_rect();
     let p = pal();
@@ -155,7 +158,11 @@ pub fn show(app: &mut App, ui: &Ui) {
         ui.set_opacity(a);
         egui::Frame::new().fill(p.surface).corner_radius(20).inner_margin(edge).shadow(theme::shadow(60, 24, 0.28)).show(ui, |ui| {
             ui.set_width(width);
-            egui::ScrollArea::vertical().max_height(r.height() - 110.0).min_scrolled_height(r.height() - 110.0).show(ui, |ui| {
+            // El degradé de abajo lo dibuja el pie, que siempre queda a la vista.
+            ui.spacing_mut().scroll.fade.strength = 0.0;
+            let mut body = egui::ScrollArea::vertical().id_salt(std::mem::discriminant(&d)).max_height(r.height() - 110.0).min_scrolled_height(r.height() - 110.0);
+            if fresh { body = body.vertical_scroll_offset(0.0) }
+            let body = body.show(ui, |ui| {
                 act = match &mut d {
                     Dialog::Choice(f) => choice(app, ui, f),
                     Dialog::Password { file, text, intent, wrong } => password(app, ui, file, text, *intent, *wrong),
@@ -167,6 +174,8 @@ pub fn show(app: &mut App, ui: &Ui) {
                     Dialog::Settings => settings_ui(app, ui),
                 };
             });
+            let up = body.state.clamped_offset().y;
+            if up > 0.0 { dim(ui, body.inner_rect.with_max_y(body.inner_rect.top() + 22.0), egui::Direction::TopDown, up) }
         });
     }).response.rect;
     // Cito se sienta en el borde de la tarjeta, si arriba queda lugar.
@@ -186,17 +195,35 @@ fn header(ui: &mut Ui, title: &str, sub: &str) {
 fn enter(ui: &Ui) -> bool {
     !egui::Popup::is_any_open(ui.ctx()) && ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
+/// Lo que sigue más allá del borde se pierde de a poco.
+fn dim(ui: &Ui, r: Rect, way: egui::Direction, more: f32) {
+    ui.painter().add(egui::Shape::gradient_rect(r, way, [pal().surface.gamma_multiply((more / 22.0).min(1.0)), Color32::TRANSPARENT]));
+}
+/// El pie de la tarjeta. Si no entra todo, los botones quedan a la vista abajo y lo demás pasa por detrás.
+fn foot<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    let low = ui.clip_rect().bottom();
+    let up = (r.bottom() + 4.0 - low).max(0.0);
+    let r = r.translate(vec2(0.0, -up));
+    if up > 0.0 {
+        let b = Rect::from_min_max(pos2(r.left() - 6.0, r.top() - 8.0), pos2(r.right() + 6.0, low));
+        ui.interact(b, Id::unique("pie-tapa"), Sense::click_and_drag());
+        ui.painter().rect_filled(b, 0, pal().surface);
+        dim(ui, b.translate(vec2(0.0, -22.0)).with_max_y(b.top()), egui::Direction::BottomUp, up);
+    }
+    ui.float(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)).id_salt("pie"), add)
+}
 fn fine(ui: &mut Ui) -> Do {
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| if widgets::button(ui, ic::CHECK, "Listo", Look::Primary).clicked() || enter(ui) { Do::Close } else { Do::Stay }).inner
+    foot(ui, |ui| if widgets::button(ui, ic::CHECK, "Listo", Look::Primary).clicked() || enter(ui) { Do::Close } else { Do::Stay })
 }
 /// Botones del pie. Devuelve `(cancelar, aceptar)`.
 fn footer(ui: &mut Ui, glyph: &str, ok: &str, on: bool) -> (bool, bool) {
     ui.add_space(12.0);
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    foot(ui, |ui| {
         let ok = ui.add_enabled_ui(on, |ui| widgets::button(ui, glyph, ok, Look::Primary).clicked() || (on && enter(ui))).inner;
         let no = widgets::button(ui, "", "Cancelar", Look::Ghost).clicked();
         (no, ok)
-    }).inner
+    })
 }
 
 fn choice(app: &mut App, ui: &mut Ui, files: &mut Vec<PathBuf>) -> Do {
@@ -219,8 +246,9 @@ fn choice(app: &mut App, ui: &mut Ui, files: &mut Vec<PathBuf>) -> Do {
             ui.painter().circle_filled(c, 29.0 + 3.0 * h, mix(p.surface, col, 0.16 + 0.84 * h));
             ui.painter().text(c, Align2::CENTER_CENTER, g, theme::body(29.0), mix(col, p.surface, h));
             ui.painter().text(pos2(r.center().x, r.top() + 106.0), Align2::CENTER_CENTER, t, theme::strong(16.0), p.ink);
-            let g = ui.painter().layout(s.into(), theme::body(13.0), p.muted, w - 40.0);
-            ui.painter().galley(pos2(r.center().x - g.size().x / 2.0, r.top() + 122.0), g, p.muted);
+            let mut j = egui::text::LayoutJob::simple(s.into(), theme::body(13.0), p.muted, w - 28.0);
+            j.halign = egui::Align::Center;
+            ui.painter().galley(pos2(r.center().x, r.top() + 122.0), ui.painter().layout_job(j), p.muted);
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 let ctx = ui.ctx().clone();
                 app.open(&ctx, std::mem::take(files), if i == 0 { Intent::Pdf } else { Intent::Convert });
@@ -231,7 +259,7 @@ fn choice(app: &mut App, ui: &mut Ui, files: &mut Vec<PathBuf>) -> Do {
     act
 }
 
-fn password(app: &mut App, ui: &mut Ui, file: &PathBuf, text: &mut String, intent: Intent, wrong: bool) -> Do {
+fn password(app: &mut App, ui: &mut Ui, file: &Path, text: &mut String, intent: Intent, wrong: bool) -> Do {
     header(ui, "Este PDF tiene contraseña", &file.file_name().unwrap_or_default().to_string_lossy());
     let r = ui.add(egui::TextEdit::singleline(text).password(true).hint_text("Contraseña").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8)));
     if text.is_empty() && !r.has_focus() { r.request_focus() }
@@ -240,7 +268,7 @@ fn password(app: &mut App, ui: &mut Ui, file: &PathBuf, text: &mut String, inten
     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     let (no, ok) = footer(ui, ic::LOCK_OPEN, "Abrir", !text.is_empty());
     if ok || (enter && !text.is_empty()) {
-        app.load(vec![file.clone()], intent, Some(std::mem::take(text)));
+        app.load(vec![file.to_path_buf()], intent, Some(std::mem::take(text)));
         return Do::Close;
     }
     if no { Do::Close } else { Do::Stay }
@@ -328,6 +356,7 @@ fn cert_ui(app: &mut App, ui: &mut Ui, s: &mut ExportState) -> bool {
             });
         } else {
             ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
                 ui.label(egui::RichText::new(ic::SEAL_CHECK).size(20.0).color(pal().green));
                 ui.label(s.p12.as_ref().unwrap().file_name().unwrap_or_default().to_string_lossy());
                 if widgets::button(ui, "", "Usar otro", Look::Ghost).clicked() { s.new_cert = true; s.p12_pass.clear() }
@@ -461,7 +490,7 @@ fn sign_ui(app: &mut App, ui: &mut Ui, s: &mut SignState) -> Do {
             return Do::Close;
         }
     }
-    widgets::segmented(ui, "firma", &mut s.tab, &[(SignTab::Draw, "Dibujar"), (SignTab::Type, "Escribir"), (SignTab::Photo, "Desde una foto")]);
+    let turned = widgets::segmented(ui, "firma", &mut s.tab, &[(SignTab::Draw, "Dibujar"), (SignTab::Type, "Escribir"), (SignTab::Photo, "Desde una foto")]);
     ui.add_space(6.0);
     let mut made = None;
     match s.tab {
@@ -502,14 +531,16 @@ fn sign_ui(app: &mut App, ui: &mut Ui, s: &mut SignState) -> Do {
             }
         }
         SignTab::Type => {
-            ui.add(egui::TextEdit::singleline(&mut s.name).hint_text("Tu nombre").font(theme::body(17.0)).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(12, 9)));
+            let r = ui.add(egui::TextEdit::singleline(&mut s.name).hint_text("Tu nombre").font(theme::body(17.0)).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(12, 9)));
+            if turned { r.request_focus() }
             let shown = if s.name.trim().is_empty() { "Tu nombre" } else { s.name.trim() };
             for (i, f) in docfonts::SCRIPTS.iter().enumerate() {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
                 let on = spring(ui.ctx(), resp.id.with(i), (s.font == i) as u8 as f32, 22.0, 0.0);
-                ui.painter().rect_filled(r, 11, mix(p.sunken, p.blue_soft, on));
+                // Siempre sobre papel blanco: así se ve la tinta que va a quedar.
+                ui.painter().rect_filled(r, 11, mix(mix(p.sunken, Color32::WHITE, p.t), Color32::from_rgb(230, 237, 255), on));
                 if on > 0.02 { ui.painter().rect_stroke(r, 11, Stroke::new(1.8 * on, p.blue), egui::StrokeKind::Inside); }
-                let ink = if p.t > 0.5 { p.ink } else { widgets::rgb(s.color) };
+                let ink = widgets::rgb(s.color);
                 ui.painter().with_clip_rect(r).text(r.left_center() + vec2(18.0 + 5.0 * on, 0.0), Align2::LEFT_CENTER, shown, egui::FontId::new(if *f == "Homemade Apple" { 19.0 } else { 27.0 }, egui::FontFamily::Name((*f).into())), ink);
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { s.font = i }
             }
@@ -553,6 +584,8 @@ fn ink_dot(ui: &mut Ui, c: Rgb, v: &mut Rgb) {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     let k = spring(ui.ctx(), resp.id, if *v == c { 1.0 } else { 0.7 }, 24.0, 0.5);
     ui.painter().circle_filled(r.center(), 10.0 * k, widgets::rgb(c));
+    // La tinta negra se perdería en la tarjeta oscura.
+    ui.painter().circle_stroke(r.center(), 10.0 * k, Stroke::new(1.0, Color32::from_white_alpha((60.0 * pal().t) as u8)));
     if *v == c { ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(2.0, pal().blue)); }
     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { *v = c }
 }
@@ -619,12 +652,12 @@ fn place(app: &mut App, s: &Signature) {
     match s {
         Signature::Ink { strokes, aspect, color } => {
             let (w, h) = if *aspect > 2.6 { (170.0, 170.0 / aspect) } else { (65.0 * aspect, 65.0) };
-            ed.stamp(Kind::Ink { strokes: strokes.clone(), color: *color, width: 1.7 }, vec2(w, h));
+            ed.stamp("Firma".into(), Kind::Ink { strokes: strokes.clone(), color: *color, width: 1.7 }, vec2(w, h));
         }
         Signature::Typed { text, font, color } => {
             let style = TextStyle { font: font.clone(), size: 34.0, color: *color, line: 1.4, ..Default::default() };
             let w = docfonts::width(&docfonts::face(font), 34.0, text) + 8.0;
-            ed.stamp(Kind::Text { text: text.clone(), style }, vec2(w, 34.0 * 1.4));
+            ed.stamp("Firma".into(), Kind::Text { text: text.clone(), style }, vec2(w, 34.0 * 1.4));
         }
         Signature::Image { file, .. } => match std::fs::read(store::dir().join(file)).msg("No encontré esa firma").and_then(|b| import::asset("Firma".into(), b, "png")) {
             Ok(a) => ed.stamp_image(a),

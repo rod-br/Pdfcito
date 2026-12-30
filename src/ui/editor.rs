@@ -185,13 +185,17 @@ impl Editor {
     pub fn stamp_image(&mut self, a: Asset) {
         let k = (220.0 / a.w.max(a.h) as f32).min(1.0);
         let size = vec2(a.w as f32 * k, a.h as f32 * k);
+        let name = a.name.clone();
         let id = self.doc.add_asset(a);
         self.snap = Arc::new(self.doc.clone());
-        self.stamp(Kind::Image { asset: id }, size);
+        self.stamp(name, Kind::Image { asset: id }, size);
     }
-    pub fn stamp(&mut self, kind: Kind, size: Vec2) {
+    /// Deja algo pegado al puntero hasta que se elige dónde va.
+    pub fn stamp(&mut self, name: String, kind: Kind, size: Vec2) {
         self.canvas.set_mode(Mode::Edit, &self.doc);
-        self.canvas.stamp = Some((kind, size));
+        // Todavía no es una capa: el número no se cruza con ninguna.
+        let id = u64::MAX - if let Kind::Image { asset } = kind { asset as u64 } else { 0 };
+        self.canvas.stamp = Some(Element { name, ..Element::new(id, [0.0, 0.0, size.x, size.y], kind) });
         self.canvas.tool = Tool::Stamp;
         self.canvas.clear();
     }
@@ -339,7 +343,7 @@ impl Editor {
                 (cmd | shift, Key::G, Cmd::Ungroup), (cmd, Key::G, Cmd::Group), (cmd, Key::L, Cmd::Lock), (cmd, Key::H, Cmd::Hide),
                 (cmd | shift, Key::ArrowUp, Cmd::Front), (cmd | shift, Key::ArrowDown, Cmd::Back), (cmd, Key::ArrowUp, Cmd::Up), (cmd, Key::ArrowDown, Cmd::Down),
                 (cmd | shift, Key::CloseBracket, Cmd::Front), (cmd | shift, Key::OpenBracket, Cmd::Back), (cmd, Key::CloseBracket, Cmd::Up), (cmd, Key::OpenBracket, Cmd::Down),
-                (none, Key::F2, Cmd::Rename),
+                (none, Key::F2, Cmd::Rename), (cmd | shift, Key::C, Cmd::Shot),
             ] {
                 if hit(m, k) { self.run(c, ctx) }
             }
@@ -446,6 +450,7 @@ impl Editor {
         ed.nav(app.set.buddy, ui, &l);
         ed.panels(app, ui, &l);
         ed.top_bar(app, ui, &l);
+        ed.way_back(ui, &l);
         // Lo que se está mirando desde un panel se ve en la hoja recién en el próximo cuadro.
         if tried != (ed.canvas.trial.is_some(), ed.canvas.extra.is_some(), ed.canvas.point) { ctx.request_repaint() }
         let down = ctx.input(|i| i.pointer.any_down());
@@ -464,14 +469,49 @@ impl Editor {
         ctx.request_repaint_after_secs(0.8);
     }
 
+    /// Cuánto se corrieron las barras para dejar la hoja sola.
+    pub fn bare(&self, ctx: &egui::Context) -> f32 {
+        spring(ctx, Id::unique("sin-barras"), self.zen as u8 as f32, 15.0, 0.1).max(0.0)
+    }
+    /// Con la hoja sola, el botón para volver aparece cuando se mueve el puntero.
+    fn way_back(&mut self, ui: &mut Ui, l: &Lay) {
+        let id = Id::unique("volver");
+        let now = ui.input(|i| i.time);
+        if !self.zen { ui.data_mut(|d| d.remove::<f64>(id)) }
+        let since = if self.zen { ui.data_mut(|d| *d.get_temp_mut_or(id, now)) } else { now };
+        let still = ui.input(|i| i.pointer.time_since_last_movement()).min((now - since) as f32);
+        let p = pal();
+        let text = ui.painter().layout_no_wrap("Mostrar las barras".into(), theme::strong(13.0), p.ink);
+        let size = vec2(text.size().x + 88.0, 38.0);
+        let home = Rect::from_min_size(pos2(l.desk.right() - size.x - 14.0, l.desk.top() + 14.0), size);
+        let over = ui.rect_contains_pointer(home);
+        let a = spring(ui.ctx(), id.with("a"), (self.zen && (still < 2.4 || over)) as u8 as f32, 16.0, 0.15);
+        if a < 0.01 { return }
+        let r = home.translate(vec2(0.0, (a - 1.0) * 60.0));
+        let resp = ui.interact(r, id.with("b"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Mostrar las barras"));
+        let h = spring(ui.ctx(), id.with("h"), resp.hovered() as u8 as f32, 24.0, 0.0);
+        surface(ui, r, size.y / 2.0);
+        ui.painter().rect_filled(r.shrink(1.0), size.y / 2.0, p.hover.gamma_multiply(h));
+        ui.painter().text(pos2(r.left() + 22.0, r.center().y), Align2::CENTER_CENTER, ic::CORNERS_IN, theme::body(18.0 - 2.0 * h), p.ink);
+        ui.painter().galley(pos2(r.left() + 38.0, r.center().y - text.size().y / 2.0), text, p.ink);
+        let key = Rect::from_center_size(pos2(r.right() - 24.0, r.center().y), Vec2::splat(22.0));
+        ui.painter().rect_filled(key, 7, p.sunken);
+        ui.painter().rect_stroke(key, 7, Stroke::new(1.0, p.line), StrokeKind::Inside);
+        ui.painter().text(key.center(), Align2::CENTER_CENTER, "F", theme::strong(12.0), p.muted);
+        widgets::ripple(ui, &resp, r, p.ink, 19);
+        if resp.clicked() { self.zen = false }
+    }
+
     /// Reparte la ventana.
     fn layout(&self, app: &App, ui: &Ui) -> Lay {
         let ctx = ui.ctx();
         let full = ui.max_rect();
         let room = widgets::room(ctx);
-        let zen = spring(ctx, Id::unique("sin-barras"), self.zen as u8 as f32, 15.0, 0.1);
+        let zen = self.bare(ctx);
         let show = 1.0 - zen;
-        let top = Rect::from_min_size(full.min, vec2(full.width(), if room == Room::Small { 52.0 } else { 58.0 }));
+        let bar = if room == Room::Small { 52.0 } else { 58.0 };
+        let top = Rect::from_min_size(full.min - vec2(0.0, bar * zen), vec2(full.width(), bar));
         let body = Rect::from_min_max(top.left_bottom(), full.max);
         let open = spring(ctx, Id::unique("cajon"), self.open as u8 as f32, 17.0, 0.12).max(0.0);
         let edit = self.canvas.mode == Mode::Edit;
@@ -558,6 +598,11 @@ impl Editor {
             let name = egui::TextEdit::singleline(&mut self.doc.name).font(theme::display(17.0)).frame(egui::Frame::NONE).desired_width(long).min_size(vec2(0.0, 34.0)).align(Align2::LEFT_CENTER).clip_text(true);
             let resp = ui.add(name).on_hover_text("Cambiar el nombre");
             if resp.changed() { self.dirty = true }
+            // Si no entra, se desvanece en vez de cortarse en seco.
+            if !resp.has_focus() && ui.painter().layout_no_wrap(self.doc.name.clone(), theme::display(17.0), p.ink).size().x > resp.rect.width() {
+                let r = Rect::from_min_max(pos2(resp.rect.right() - 30.0, resp.rect.top()), resp.rect.max + vec2(1.0, 0.0));
+                ui.painter().add(egui::Shape::gradient_rect(r, egui::Direction::LeftToRight, [egui::Color32::TRANSPARENT, p.surface]));
+            }
             let h = spring(ui.ctx(), resp.id.with("h"), if resp.has_focus() { 1.0 } else if resp.hovered() { 0.5 } else { 0.0 }, 22.0, 0.0);
             let y = resp.rect.bottom() + 2.0;
             ui.painter().hline(egui::Rangef::new(resp.rect.left(), egui::lerp(resp.rect.x_range(), h)), y, Stroke::new(2.0, mix(p.line, p.blue, h * 2.0 - 1.0).gamma_multiply(h)));
@@ -740,7 +785,7 @@ impl Editor {
 
     /// Menú contextual: también sale de las capas y del botón «Más».
     fn menu(&mut self, ui: &mut Ui) {
-        widgets::menu_look(ui, 226.0);
+        widgets::menu_look(ui, 266.0);
         let ctx = ui.ctx().clone();
         let line = |ui: &mut Ui| { let r = ui.allocate_space(vec2(ui.available_width(), 9.0)).1; ui.painter().hline(r.x_range().shrink(6.0), r.center().y, Stroke::new(1.0, pal().line)); };
         if self.canvas.mode == Mode::Organize {
@@ -766,7 +811,7 @@ impl Editor {
             any
         };
         if self.canvas.sel.is_empty() {
-            show(ui, self, &[Cmd::Paste, Cmd::All]);
+            show(ui, self, &[Cmd::Paste, Cmd::All, Cmd::Shot]);
             line(ui);
             let i = self.focus_page();
             if widgets::item(ui, ic::FILE_PLUS, "Hoja en blanco después", "", true) { self.blank_after(i) }
@@ -787,7 +832,7 @@ impl Editor {
         line(ui);
         show(ui, self, &[Cmd::Group, Cmd::Ungroup, Cmd::Rename, Cmd::Lock, Cmd::Hide]);
         line(ui);
-        show(ui, self, &[Cmd::Flatten, Cmd::SavePng, Cmd::Everywhere, Cmd::Reset]);
+        show(ui, self, &[Cmd::Shot, Cmd::SavePng, Cmd::Flatten, Cmd::Everywhere, Cmd::Reset]);
     }
     fn extract(&mut self) {
         let list = ranges(&self.target_pages());
@@ -826,10 +871,16 @@ impl Editor {
         self.shelf = pill(ui, "nav", b, 0.0, |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             let i = self.canvas.current;
-            ui.add_enabled_ui(i > 0, |ui| if widgets::icon_sized(ui, ic::CARET_UP, "Página anterior", false, 28.0).clicked() { self.canvas.focus(&self.doc, i - 1) });
-            let (r, _) = ui.allocate_exact_size(vec2(66.0, 28.0), Sense::hover());
-            widgets::rolling(ui, Id::unique("nav-n"), r.center(), &format!("{} de {n}", i + 1), theme::strong(13.5), p.ink);
-            ui.add_enabled_ui(i + 1 < n, |ui| if widgets::icon_sized(ui, ic::CARET_DOWN, "Página siguiente", false, 28.0).clicked() { self.canvas.focus(&self.doc, i + 1) });
+            if self.canvas.mode == Mode::Edit {
+                ui.add_enabled_ui(i > 0, |ui| if widgets::icon_sized(ui, ic::CARET_UP, "Página anterior", false, 28.0).clicked() { self.canvas.focus(&self.doc, i - 1) });
+                let (r, _) = ui.allocate_exact_size(vec2(66.0, 28.0), Sense::hover());
+                widgets::rolling(ui, Id::unique("nav-n"), r.center(), &format!("{} de {n}", i + 1), theme::strong(13.5), p.ink);
+                ui.add_enabled_ui(i + 1 < n, |ui| if widgets::icon_sized(ui, ic::CARET_DOWN, "Página siguiente", false, 28.0).clicked() { self.canvas.focus(&self.doc, i + 1) });
+            } else {
+                // Con todas a la vista no hay una «actual»: sólo cuántas son.
+                let (r, _) = ui.allocate_exact_size(vec2(82.0, 28.0), Sense::hover());
+                widgets::rolling(ui, Id::unique("nav-n"), r.center(), &if n == 1 { "1 hoja".into() } else { format!("{n} hojas") }, theme::strong(13.5), p.ink);
+            }
             ui.add_space(8.0);
             if widgets::icon_sized(ui, ic::MINUS, "Alejar", false, 28.0).clicked() { self.canvas.zoom_by(1.0 / 1.25, None) }
             let (r, z) = ui.allocate_exact_size(vec2(48.0, 28.0), Sense::click());

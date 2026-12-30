@@ -46,6 +46,13 @@ impl Canvas {
         };
         matches!(line.pc.objects.get(line.edit.obj)?.kind, ObjKind::Text { .. }).then_some(line)
     }
+    /// El texto de una capa o de un renglón del PDF, con sus cambios.
+    pub fn words(&self, p: &Page, s: Sel) -> Option<String> {
+        if let Sel::El(id) = s && let Some(Kind::Text { text, .. }) = p.elements.iter().find(|e| e.id == id).map(|e| &e.kind) { return Some(text.clone()) }
+        let l = self.line(p, s)?;
+        let ObjKind::Text { text, .. } = &l.obj().kind else { return None };
+        Some(l.edit.text.clone().unwrap_or_else(|| text.trim_end().into()))
+    }
     /// ¿Es un renglón del PDF que se puede reescribir?
     pub fn is_line(&self, p: &Page, s: Sel) -> bool {
         self.line(p, s).is_some()
@@ -53,14 +60,9 @@ impl Canvas {
     pub fn start_typing(&mut self, doc: &Doc, i: usize, s: Sel) {
         let p = &doc.pages[i];
         let own = matches!(s, Sel::El(id) if p.elements.iter().any(|e| e.id == id && matches!(e.kind, Kind::Text { .. })));
-        self.typing = match (s, self.line(p, s)) {
-            (Sel::El(id), _) if own => Some(Typing::El { page: p.id, id }),
-            (_, Some(l)) => {
-                let ObjKind::Text { text, .. } = &l.obj().kind else { return };
-                let text = l.edit.text.clone().unwrap_or_else(|| text.trim_end().to_string());
-                Some(Typing::Original { page: p.id, sel: s, before: text.clone(), text })
-            }
-            _ => None,
+        self.typing = match s {
+            Sel::El(id) if own => Some(Typing::El { page: p.id, id }),
+            _ => self.words(p, s).map(|text| Typing::Original { page: p.id, sel: s, before: text.clone(), text }),
         };
         self.typing_focus = self.typing.is_some();
         self.select(p.id, vec![s]);
@@ -91,8 +93,7 @@ impl Canvas {
                 let lh = style.size * style.line * tf.k;
                 let (col, al) = (rgb(style.color), match style.align { Align::Left => egui::Align::LEFT, Align::Center => egui::Align::Center, Align::Right => egui::Align::RIGHT });
                 let mut layout = |ui: &Ui, s: &dyn egui::TextBuffer, w: f32| {
-                    let mut j = LayoutJob::default();
-                    j.halign = al;
+                    let mut j = LayoutJob { halign: al, ..Default::default() };
                     j.wrap.max_width = w;
                     j.append(s.as_str(), 0.0, egui::TextFormat { font_id: egui::FontId::new(size, fam.clone()), color: col, line_height: Some(lh), ..Default::default() });
                     ui.fonts_mut(|f| f.layout_job(j))
@@ -156,7 +157,8 @@ impl Canvas {
                 p.elements.retain(|e| e.id != id || !matches!(&e.kind, Kind::Text { text, .. } if text.trim().is_empty()));
                 changed |= n != p.elements.len();
             }
-            Typing::Original { sel, text, before, .. } if text != before && !esc => {
+            // Escape también guarda, como en los cuadros propios; sólo vacío se arrepiente.
+            Typing::Original { sel, text, before, .. } if text != before && !(esc && text.trim().is_empty()) => {
                 self.replace_text(doc, i, sel, &text);
                 changed = true;
             }
