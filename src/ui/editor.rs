@@ -77,6 +77,8 @@ pub struct Editor {
     mood: Option<Act>,
     /// La barra flotante de más abajo, donde se puede parar.
     shelf: Rect,
+    /// El número de hoja que se está escribiendo, y si recién se abrió.
+    jump: Option<(String, bool)>,
 }
 
 /// Quién pide el color cuando el cuentagotas se usa desde la barra.
@@ -108,7 +110,7 @@ impl Editor {
         Self {
             snap: Arc::new(doc.clone()), base: state(&doc), doc, canvas: Canvas::default(), recent: recent.unwrap_or_else(fresh_id), path: None, replaces: None,
             render: Renderer::new(ctx), undo: vec![], redo: vec![], cut: false, seen_steps: 0, dirty: false, unsaved: None, font_filter: String::new(), special: None,
-            is_text: false, last_shape: ShapeKind::Rect, list: Default::default(), uid: fresh_id(), queue: vec![], tab: Tab::Layers, low: Tab::Layers, open: false, zen: false, mood: None, shelf: Rect::NOTHING,
+            is_text: false, last_shape: ShapeKind::Rect, list: Default::default(), uid: fresh_id(), queue: vec![], tab: Tab::Layers, low: Tab::Layers, open: false, zen: false, mood: None, shelf: Rect::NOTHING, jump: None,
         }
     }
     /// El estado actual pasa a ser el punto de partida: no se puede deshacer más atrás.
@@ -337,11 +339,9 @@ impl Editor {
                 if hit(m, k) { self.run(c, ctx) }
             }
         }
-        for (k, d) in [(Key::PageDown, 1i32), (Key::PageUp, -1)] {
-            if hit(none, k) {
-                let i = (self.canvas.current as i32 + d).clamp(0, self.doc.pages.len() as i32 - 1) as usize;
-                self.canvas.focus(&self.doc, i);
-            }
+        let (here, last) = (self.canvas.current, self.doc.pages.len().saturating_sub(1));
+        for (k, i) in [(Key::PageDown, here + 1), (Key::PageUp, here.saturating_sub(1)), (Key::Home, 0), (Key::End, last)] {
+            if hit(none, k) || hit(cmd, k) { self.canvas.focus(&self.doc, i) }
         }
         // Las flechas mueven lo elegido o, si no hay nada, la vista.
         if ctx.memory(|m| m.focused().is_none()) {
@@ -874,21 +874,22 @@ impl Editor {
         let n = self.doc.pages.len();
         let y = l.view.bottom() - if l.room == Room::Small { 24.0 } else { 30.0 } + (1.0 - l.show) * 70.0;
         if l.show < 0.02 { return }
+        let edit = self.canvas.mode == Mode::Edit;
+        let (wide, rest) = if edit { ((38.0 + n.to_string().len() as f32 * 16.0).max(66.0), 210.0) } else { (82.0, 148.0) };
         // En una ventana angosta se corre un poco: a la derecha está sentado Cito.
-        let x = if buddy && l.room == Room::Small { l.view.center().x.min(l.desk.right() - 84.0 - 138.0) } else { l.view.center().x };
+        let half = (wide + rest) / 2.0;
+        let x = if buddy && l.room == Room::Small { l.view.center().x.min(l.desk.right() - 84.0 - half).max(l.desk.left() + 8.0 + half) } else { l.view.center().x };
         let b = Rect::from_center_size(pos2(x, y), vec2(290.0, 38.0));
         self.shelf = pill(ui, "nav", b, 0.0, |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             let i = self.canvas.current;
-            if self.canvas.mode == Mode::Edit {
+            if edit {
                 ui.add_enabled_ui(i > 0, |ui| if widgets::icon_sized(ui, ic::CARET_UP, "Página anterior", false, 28.0).clicked() { self.canvas.focus(&self.doc, i - 1) });
-                let (r, _) = ui.allocate_exact_size(vec2(66.0, 28.0), Sense::hover());
-                widgets::rolling(ui, Id::unique("nav-n"), r.center(), &format!("{} de {n}", i + 1), theme::strong(13.5), p.ink);
+                self.which(ui, &format!("{} de {n}", i + 1), wide);
                 ui.add_enabled_ui(i + 1 < n, |ui| if widgets::icon_sized(ui, ic::CARET_DOWN, "Página siguiente", false, 28.0).clicked() { self.canvas.focus(&self.doc, i + 1) });
             } else {
                 // Con todas a la vista no hay una «actual»: sólo cuántas son.
-                let (r, _) = ui.allocate_exact_size(vec2(82.0, 28.0), Sense::hover());
-                widgets::rolling(ui, Id::unique("nav-n"), r.center(), &if n == 1 { "1 hoja".into() } else { format!("{n} hojas") }, theme::strong(13.5), p.ink);
+                self.which(ui, &if n == 1 { "1 hoja".into() } else { format!("{n} hojas") }, wide);
             }
             ui.add_space(8.0);
             if widgets::icon_sized(ui, ic::MINUS, "Alejar", false, 28.0).clicked() { self.canvas.zoom_by(1.0 / 1.25, None) }
@@ -897,6 +898,34 @@ impl Editor {
             if z.on_hover_text("Ajustar a la ventana (Ctrl+0)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.canvas.fit() }
             if widgets::icon_sized(ui, ic::PLUS, "Acercar", false, 28.0).clicked() { self.canvas.zoom_by(1.25, None) }
         });
+    }
+
+    /// Por qué hoja se va. Con un clic se escribe a cuál ir.
+    fn which(&mut self, ui: &mut Ui, text: &str, wide: f32) {
+        let (p, n) = (pal(), self.doc.pages.len());
+        let (r, z) = ui.allocate_exact_size(vec2(wide, 28.0), Sense::click());
+        let Some((num, fresh)) = &mut self.jump else {
+            let live = n > 1 && z.hovered();
+            widgets::rolling(ui, Id::unique("nav-n"), r.center(), text, theme::strong(13.5), mix(p.ink, p.blue, live as u8 as f32));
+            if n > 1 && z.on_hover_text("Escribir a qué hoja ir").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.jump = Some(((self.canvas.current + 1).to_string(), true)) }
+            return;
+        };
+        let k = Id::unique("ir-a");
+        let field = egui::TextEdit::singleline(num).id(k).char_limit(6).font(theme::strong(13.5)).align(Align2::CENTER_CENTER).margin(egui::Margin::symmetric(4, 3)).desired_width(wide - 8.0);
+        let e = ui.put(r.shrink2(vec2(4.0, 1.0)), field);
+        if std::mem::take(fresh) {
+            e.request_focus();
+            let mut s = egui::TextEdit::load_state(ui.ctx(), k).unwrap_or_default();
+            s.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(num.chars().count()))));
+            s.store(ui.ctx(), k);
+        } else if e.lost_focus() || !e.has_focus() {
+            let to = num.trim().parse::<usize>().ok().filter(|_| ui.input(|i| i.key_pressed(Key::Enter)));
+            self.jump = None;
+            let Some(i) = to.map(|t| t.clamp(1, n) - 1) else { return };
+            self.canvas.focus(&self.doc, i);
+            // Entre tantas miniaturas, que se note cuál es.
+            if self.canvas.mode == Mode::Organize { self.canvas.picked = [self.doc.pages[i].id].into() }
+        }
     }
 
     /// Propiedades, capas e historial: fijos, en un cajón o en una bandeja.

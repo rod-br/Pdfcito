@@ -1,4 +1,5 @@
-//! El lienzo: cámara, hojas animadas y pintura. Elegir y mover capas está en `pick`; escribir, en `typing`.
+//! El lienzo: cámara, hojas animadas y pintura. Elegir y mover capas está en `pick`; escribir, en `typing`; la barra del costado, en `bar`.
+mod bar;
 mod pick;
 mod typing;
 
@@ -221,6 +222,7 @@ pub struct Canvas {
     pop: (u64, f64),
     /// Trazo al que se le suman los siguientes.
     ink: Option<(u64, u64)>,
+    bar: bar::Bar,
 }
 
 pub const GAP: f32 = 30.0;
@@ -236,7 +238,7 @@ impl Default for Canvas {
             zoom: 1.0, zoom_to: 1.0, point: None, trial: None, extra: None, catch: None, veil: None, resp: None, art: Art::default(), pos: Vec2::ZERO, to: Vec2::ZERO, views: HashMap::new(),
             tex: HashMap::new(), holes: vec![], bad: HashSet::new(), lift: None, errors: HashMap::new(), ghosts: vec![], drag: None, anchor: None, rect: Rect::NOTHING,
             view: Rect::NOTHING, fit: true, shape: None, auto: true, typing_focus: false, clock: 0.0, wave: -9.0, last: None, known: HashSet::new(), seen: HashMap::new(),
-            motions: HashMap::new(), gone: vec![], guides: vec![], hint: None, hover: None, halo: None, pop: (0, 0.0), ink: None,
+            motions: HashMap::new(), gone: vec![], guides: vec![], hint: None, hover: None, halo: None, pop: (0, 0.0), ink: None, bar: Default::default(),
         }
     }
 }
@@ -516,6 +518,7 @@ impl Canvas {
         if !self.gone.is_empty() || !self.motions.is_empty() || !self.ghosts.is_empty() { ctx.request_repaint() }
         self.overlay(ui, doc, &tfs, &visible, fonts, now);
         changed |= self.type_over(ui, doc, &tfs, fonts);
+        self.slide(ui, doc, now);
         self.request(&ctx, doc, snap, r, &tfs, &visible);
         self.resp = Some(resp);
         changed
@@ -576,13 +579,14 @@ impl Canvas {
                 self.pos -= scroll / self.zoom;
             }
         }
-        let bottom = self.targets(doc, None).iter().zip(&doc.pages).map(|((c, k), p)| c.y + p.shown_size().1 * k / 2.0).fold(0.0, f32::max);
-        let half = self.view.size() / 2.0 / self.zoom_to;
+        let (lo, hi) = self.span(doc);
+        self.to.y = self.to.y.clamp(lo, hi);
         let wide = doc.pages.iter().map(|p| p.shown_size().0).fold(0.0, f32::max) / 2.0;
-        let lo = (half.y - 30.0 / self.zoom_to).min(bottom / 2.0);
-        self.to.y = self.to.y.clamp(lo, (bottom - half.y + 90.0 / self.zoom_to).max(lo));
-        let slack = if self.mode == Mode::Edit { (wide - half.x + 60.0 / self.zoom_to).max(0.0) } else { 0.0 };
+        let slack = if self.mode == Mode::Edit { (wide - self.view.width() / 2.0 / self.zoom_to + 60.0 / self.zoom_to).max(0.0) } else { 0.0 };
         self.to.x = self.to.x.clamp(-slack, slack);
+        // A una hoja lejana se llega desde cerca, sin sobrevolar todas las del medio.
+        let (far, way) = (self.view.height() / self.zoom * 2.5, self.to.y - self.pos.y);
+        if way.abs() > far && self.clock - self.wave > 0.6 { self.pos.y = self.to.y - far * way.signum() }
         let t = if theme::calm() { 1.0 } else { 1.0 - (-dt(ctx) * 16.0).exp() };
         self.zoom += (self.zoom_to - self.zoom) * t;
         self.pos += (self.to - self.pos) * t;

@@ -40,6 +40,7 @@ p12-keystore = "0.4"
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland-csd-adwaita", "wayland-dlopen"] }
 wayland-client = { version = "0.31", features = ["system"] }
 rustix = { version = "1", features = ["event"] }
+libc = "0.2"
 
 [dev-dependencies]
 image-webp = "0.2"

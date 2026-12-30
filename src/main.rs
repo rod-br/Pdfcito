@@ -9,7 +9,20 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 
+/// glibc le guarda a cada hilo la memoria que ya soltó: tras veinte PDFs, medio giga de más.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn thrifty() {
+    // SAFETY: sólo cambia ajustes del reparto de memoria, y todavía no hay otros hilos.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 4);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 1 << 20);
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    thrifty();
     let up = Rc::new(Cell::new(false));
     let fine = catch_unwind(AssertUnwindSafe(|| open(std::env::args_os().skip(1).map(Into::into).collect(), up.clone())));
     match fine {

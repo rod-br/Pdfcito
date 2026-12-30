@@ -3852,6 +3852,7 @@ dependencies = [
  "image",
  "image-webp",
  "jxl-oxide",
+ "libc",
  "lopdf",
  "p12-keystore",
  "pulldown-cmark",

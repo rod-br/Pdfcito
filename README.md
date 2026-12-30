@@ -85,6 +85,7 @@ Las arrastrás, girás, duplicás, borrás o extraés, de a una o varias juntas.
 ![Girar, duplicar y borrar hojas](docs/organizar.gif)
 
 - Unir PDFs, fotos y documentos en uno solo
+- Con cientos de hojas, la barra del costado dice por dónde vas y un clic en el número te lleva a cualquiera
 - 2, 4, 6 o 9 hojas por carilla para imprimir
 
 ## Firmar
@@ -176,6 +177,7 @@ cargo run --release
 | <kbd>F</kbd> | Ver sólo la hoja |
 | <kbd>Ctrl</kbd> rueda · <kbd>Ctrl</kbd> <kbd>0</kbd> | Zoom, ajustar a la ventana |
 | <kbd>Espacio</kbd> arrastrando | Mover la vista |
+| <kbd>Inicio</kbd> · <kbd>Fin</kbd> · <kbd>Re Pág</kbd> · <kbd>Av Pág</kbd> | Primera hoja, última, anterior, siguiente |
 
 Al arrastrar, <kbd>Mayús</kbd> mantiene la dirección o la proporción, <kbd>Alt</kbd> hace una copia y <kbd>Ctrl</kbd> suelta el imán.
 
