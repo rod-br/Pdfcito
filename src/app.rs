@@ -14,7 +14,7 @@ use crate::ui::stage::{End, Gift, Kind, Show};
 use crate::ui::fx::{back, part};
 use crate::ui::theme::{self, Fonts, mix, pal};
 use crate::ui::widgets::{self, Float, Room, ease, spring};
-use crate::ui::{dialogs, home, picker};
+use crate::ui::{ask, dialogs, home, picker};
 use eframe::egui::{self, Align2, Id, Key, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use egui_phosphor::regular as ic;
 use std::path::PathBuf;
@@ -76,7 +76,13 @@ pub struct App {
     toasts: Vec<Toast>,
     party: Option<f64>,
     pending: Vec<PathBuf>,
+    /// Los ajustes como estaban la última vez que se leyeron o se guardaron.
+    base: Settings,
     settings_dirty: bool,
+    /// Ya se vio si la ventana entra en la pantalla.
+    placed: bool,
+    /// El último tamaño de la ventana y desde cuándo lo tiene.
+    sized: (Vec2, f64),
     shown: Screen,
     changed_at: f64,
     #[cfg(target_os = "linux")]
@@ -84,13 +90,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, files: Vec<PathBuf>) -> Self {
-        let set = Settings::load();
+    pub fn new(cc: &eframe::CreationContext, set: Settings, files: Vec<PathBuf>) -> Self {
         let fonts = Fonts::install(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, set.dark, set.calm, true);
         // Buscar las fuentes del sistema tarda: se adelanta mientras se ve el inicio.
         std::thread::spawn(|| std::sync::LazyLock::force(&crate::core::fonts::SYSTEM_FAMILIES).len());
         Self {
+            base: set.clone(), placed: false, sized: (Vec2::ZERO, 0.0),
             screen: Screen::Home, ed: None, conv: Convert::default(), set, jobs: Jobs::new(&cc.egui_ctx), fonts, cito: Cito::default(), dialog: None, busy: None, shows: 0,
             thumbs: Default::default(), flight: None, reveal: None, flipping: None, late: vec![], toasts: vec![], party: None, pending: files, settings_dirty: false, shown: Screen::Home, changed_at: 0.0,
             #[cfg(target_os = "linux")]
@@ -151,22 +157,43 @@ impl App {
         self.cito.react(Act::Light(!self.set.dark));
     }
 
+    /// Si no entra cómoda en la pantalla, la ventana la ocupa toda. Después se recuerda cómo la dejan.
+    fn window(&mut self, ctx: &egui::Context) {
+        let (now, size, v) = ctx.input(|i| (i.time, i.content_rect().size(), i.viewport().clone()));
+        if v.minimized == Some(true) || v.fullscreen == Some(true) { return }
+        let max = v.maximized == Some(true);
+        if let (false, Some(screen)) = (self.placed, v.monitor_size) {
+            self.placed = true;
+            // La primera vez se deja lugar para la barra de título y la de tareas. Un tamaño elegido a mano se respeta.
+            let room = if self.set.window.is_some() { screen } else { screen - vec2(24.0, 96.0) };
+            let big = size.x > room.x || size.y > room.y;
+            if big && !max { ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.min(screen * vec2(0.9, 0.8)))) }
+            if (big || self.set.maximized) && !max { return ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true)) }
+        }
+        self.set.maximized = max;
+        // Al agrandarla pasa por tamaños intermedios: vale el que se queda quieto.
+        const STILL: f64 = 0.5;
+        if self.sized.0 != size {
+            self.sized = (size, now);
+            ctx.request_repaint_after_secs(STILL as f32 + 0.05);
+        } else if !max && now - self.sized.1 > STILL {
+            self.set.window = Some(size.into());
+        }
+    }
+
     /// Elegir archivos sin frenar la interfaz.
     pub fn pick(&mut self, intent: Intent) {
         let dir = self.set.last_dir.clone();
         self.jobs.run(move || {
-            let mut d = rfd::FileDialog::new();
-            if let Some(p) = dir.filter(|d| d.is_dir()) { d = d.set_directory(p) }
             let imgs = crate::core::images::EXTS;
             let docs: Vec<&str> = ["pdf"].iter().chain(import::DOCS).copied().collect();
             let all: Vec<&str> = ["pdfcito"].iter().chain(&docs).chain(imgs).copied().collect();
-            d = match intent {
-                Intent::Stamp => d.add_filter("Imágenes", imgs),
-                Intent::Convert => d.add_filter("Imágenes y PDF", &imgs.iter().chain(&["pdf"]).copied().collect::<Vec<_>>()),
-                _ => d.add_filter("Todo lo que abre Pdfcito", &all).add_filter("PDF", &["pdf"]).add_filter("Imágenes", imgs).add_filter("Documentos", &docs),
-            };
-            let got = if intent == Intent::Stamp { d.pick_file().map(|f| vec![f]) } else { d.pick_files() };
-            Box::new(move |app: &mut App, ctx: &egui::Context| if let Some(f) = got { app.open(ctx, f, intent) })
+            let got = ask::file(dir, |d| match intent {
+                Intent::Stamp => d.add_filter("Imágenes", imgs).pick_file().map(|f| vec![f]),
+                Intent::Convert => d.add_filter("Imágenes y PDF", &imgs.iter().chain(&["pdf"]).copied().collect::<Vec<_>>()).pick_files(),
+                _ => d.add_filter("Todo lo que abre Pdfcito", &all).add_filter("PDF", &["pdf"]).add_filter("Imágenes", imgs).add_filter("Documentos", &docs).pick_files(),
+            });
+            Box::new(move |app: &mut App, ctx: &egui::Context| match got { Ok(Some(f)) => app.open(ctx, f, intent), Ok(None) => {} Err(e) => app.warn(e) })
         });
     }
     /// Pide dónde guardar y sigue con `then`.
@@ -174,29 +201,34 @@ impl App {
         let (dir, name) = (self.set.last_dir.clone(), name.to_string());
         self.jobs.run(move || {
             // Para pruebas automáticas, donde no hay quien conteste el diálogo.
-            let p = match std::env::var_os("PDFCITO_GUARDAR_EN") {
-                Some(d) => Some(free_path(d.as_ref(), &name, ext)),
-                None => {
-                    let mut d = rfd::FileDialog::new().set_file_name(format!("{name}.{ext}")).add_filter(ext, &[ext]);
-                    if let Some(p) = dir.filter(|d| d.is_dir()) { d = d.set_directory(p) }
-                    d.save_file().map(|p| if p.extension().is_none() { p.with_extension(ext) } else { p })
-                }
+            let got = match std::env::var_os("PDFCITO_GUARDAR_EN") {
+                Some(d) => Ok(Some(free_path(d.as_ref(), &name, ext))),
+                None => ask::file(dir, |d| d.set_file_name(format!("{name}.{ext}")).add_filter(ext, &[ext]).save_file())
+                    .map(|p| p.map(|p| if p.extension().is_none() { p.with_extension(ext) } else { p })),
             };
-            Box::new(move |app: &mut App, ctx: &egui::Context| if let Some(p) = p {
+            Box::new(move |app: &mut App, ctx: &egui::Context| {
+                let Some(p) = app.or_documents(got, |d| free_path(d, &name, ext)) else { return };
                 app.remember_dir(&p);
                 then(app, ctx, p)
             })
         });
     }
+    /// Lo que se eligió. Si no había con qué elegir, va a Documentos, y se cuenta.
+    fn or_documents(&mut self, got: Result<Option<PathBuf>, String>, name: impl FnOnce(&std::path::Path) -> PathBuf) -> Option<PathBuf> {
+        match (got, ask::fallback()) {
+            (Ok(p), _) => p,
+            (Err(_), Some(d)) => {
+                self.say(format!("Este sistema no tiene con qué elegir carpeta. Va a «{}»", ask::called(&d)));
+                Some(name(&d))
+            }
+            (Err(e), None) => { self.warn(e); None }
+        }
+    }
     pub fn pick_folder(&mut self, then: impl FnOnce(&mut App, &egui::Context, PathBuf) + Send + 'static) {
         let dir = self.set.last_dir.clone();
         self.jobs.run(move || {
-            let p = std::env::var_os("PDFCITO_GUARDAR_EN").map(PathBuf::from).or_else(|| {
-                let mut d = rfd::FileDialog::new();
-                if let Some(p) = dir.filter(|d| d.is_dir()) { d = d.set_directory(p) }
-                d.pick_folder()
-            });
-            Box::new(move |app: &mut App, ctx: &egui::Context| if let Some(p) = p { then(app, ctx, p) })
+            let got = match std::env::var_os("PDFCITO_GUARDAR_EN") { Some(d) => Ok(Some(d.into())), None => ask::file(dir, |d| d.pick_folder()) };
+            Box::new(move |app: &mut App, ctx: &egui::Context| if let Some(p) = app.or_documents(got, |d| d.into()) { then(app, ctx, p) })
         });
     }
     fn remember_dir(&mut self, p: &std::path::Path) {
@@ -654,6 +686,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         theme::apply(&ctx, self.set.dark, self.set.calm, self.reveal.is_some());
+        self.window(&ctx);
         for then in self.jobs.done() { then(self, &ctx) }
         // Si la foto no llega, se cambia igual.
         if self.flipping.is_some_and(|t| ctx.input(|i| i.time) - t > 0.5) { self.flip(&ctx) }
@@ -716,7 +749,7 @@ impl eframe::App for App {
         if self.reveal.as_mut().is_some_and(|r| !r.paint(&ctx)) { self.reveal = None }
         self.autosave(false);
         if std::mem::take(&mut self.settings_dirty) {
-            if let Err(e) = self.set.save() { self.warn(e) }
+            if let Err(e) = self.set.save(&mut self.base) { self.warn(e) }
         }
         let title = match (&self.ed, self.screen) { (Some(e), Screen::Editor) => format!("{} — Pdfcito", e.doc.name), _ => "Pdfcito".into() };
         if ctx.data(|d| d.get_temp::<String>(Id::unique("titulo"))).as_ref() != Some(&title) {
@@ -731,7 +764,7 @@ impl eframe::App for App {
             let r = Recent { id: ed.recent.clone(), name: ed.doc.name.clone(), pages: ed.doc.pages.len(), when: store::now(), path: ed.path.clone() };
             if store::pack(&ed.doc).and_then(|b| store::write_safe(&r.file(), &b)).is_ok() { self.set.touch(r) }
         }
-        let _ = self.set.save();
+        let _ = self.set.save(&mut self.base);
         let _ = std::fs::remove_dir_all(scratch());
     }
 }

@@ -137,14 +137,24 @@ pub struct Settings {
     pub buddy_x: f32,
     /// Consejos que ya dio, un bit por cada uno. El último es el saludo.
     pub told: u64,
+    /// El tamaño de la ventana cuando no estaba maximizada, y si la última vez lo estaba.
+    pub window: Option<[f32; 2]>,
+    pub maximized: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: false, recents: vec![], signatures: vec![], last_dir: None, calm: false, panel: 292.0, split: 0.5, buddy: true, scenes: true, talk: 1, buddy_x: 1.0, told: 0 }
+        Self { dark: false, recents: vec![], signatures: vec![], last_dir: None, calm: false, panel: 292.0, split: 0.5, buddy: true, scenes: true, talk: 1, buddy_x: 1.0, told: 0, window: None, maximized: false }
     }
 }
 
 pub const MAX_RECENTS: usize = 24;
+
+/// Una lista que cambiaron dos a la vez: queda lo que sumó cada uno y se va lo que borró cualquiera.
+fn blend<T: Clone>(base: &[T], mine: &[T], disk: &[T], same: impl Fn(&T, &T) -> bool) -> Vec<T> {
+    let has = |l: &[T], x: &T| l.iter().any(|y| same(x, y));
+    let kept = mine.iter().filter(|x| has(disk, x) || !has(base, x));
+    kept.chain(disk.iter().filter(|x| !has(mine, x) && !has(base, x))).cloned().collect()
+}
 
 impl Settings {
     pub fn load() -> Self {
@@ -156,12 +166,39 @@ impl Settings {
             Self::default()
         })
     }
-    pub fn save(&self) -> Res<()> {
-        write_safe(&dir().join("ajustes.json"), &serde_json::to_vec_pretty(self).msg("Ajustes")?)
+    /// Guarda sin pisar lo que haya guardado otra ventana abierta. `base` es cómo estaba todo la última vez que esta leyó o guardó.
+    pub fn save(&mut self, base: &mut Self) -> Res<()> {
+        let path = dir().join("ajustes.json");
+        // De a una por vez, también entre programas.
+        let turn = std::fs::File::create(dir().join("ajustes.turno")).ok();
+        if let Some(t) = &turn { let _ = t.lock(); }
+        let disk = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let all = match disk { Some(d) => self.join(base, d), None => self.clone() };
+        write_safe(&path, &serde_json::to_vec_pretty(&all).msg("Ajustes")?)?;
+        *base = self.clone();
+        Ok(())
+    }
+    /// Lo que hay que escribir si en el disco dice `disk`: de lo que esta ventana no cambió vale lo de allá. Las listas se juntan acá también.
+    pub fn join(&mut self, base: &Self, disk: Self) -> Self {
+        self.recents = blend(&base.recents, &self.recents, &disk.recents, |a, b| a.id == b.id);
+        for r in &mut self.recents {
+            if let Some(d) = disk.recents.iter().find(|d| d.id == r.id && d.when > r.when) { *r = d.clone() }
+        }
+        self.recents.sort_by_key(|r| std::cmp::Reverse(r.when));
+        self.trim();
+        self.signatures = blend(&base.signatures, &self.signatures, &disk.signatures, |a, b| a == b);
+        let fields = |s: &Self| match serde_json::to_value(s) { Ok(serde_json::Value::Object(m)) => m, _ => Default::default() };
+        let (was, mut all) = (fields(base), fields(&disk));
+        for (k, v) in fields(self) { if was.get(&k) != Some(&v) { all.insert(k, v); } }
+        let all = serde_json::from_value(serde_json::Value::Object(all)).unwrap_or(disk);
+        Self { recents: self.recents.clone(), signatures: self.signatures.clone(), ..all }
     }
     pub fn touch(&mut self, r: Recent) {
         self.recents.retain(|x| x.id != r.id);
         self.recents.insert(0, r);
+        self.trim();
+    }
+    fn trim(&mut self) {
         while self.recents.len() > MAX_RECENTS {
             // El recién llegado queda primero; se va el más viejo.
             let old = self.recents.pop().unwrap();

@@ -225,3 +225,22 @@ fn digital_signature_covers_file() {
         std::fs::write(dir.join("editado.pdf"), export::build(&e, &all(&e), &Default::default()).unwrap()).unwrap();
     }
 }
+
+/// Dos ventanas abiertas a la vez no se pisan los ajustes.
+#[test]
+fn two_windows_share_settings() {
+    use pdfcito::core::store::{Recent, Settings, Signature};
+    let rec = |id: &str, when| Recent { id: id.into(), name: id.into(), pages: 1, when, path: None };
+    let sig = |t: &str| Signature::Typed { text: t.into(), font: "Caveat".into(), color: [0, 0, 0] };
+    let start = Settings { recents: vec![rec("viejo", 10), rec("otro", 5)], signatures: vec![sig("Ana"), sig("Beto")], ..Settings::default() };
+    let mut mine = Settings { panel: 333.0, signatures: vec![sig("Ana")], ..start.clone() };
+    mine.touch(rec("mío", 20));
+    let disk = Settings { dark: true, recents: vec![rec("viejo", 40), rec("suyo", 30)], signatures: vec![sig("Caro"), sig("Ana"), sig("Beto")], ..start.clone() };
+    let all = mine.join(&start, disk);
+    // Queda lo que sumó cada una, lo editado más tarde primero, y se va lo que borró cualquiera.
+    assert_eq!(all.recents, [rec("viejo", 40), rec("suyo", 30), rec("mío", 20)]);
+    assert_eq!(all.signatures, [sig("Ana"), sig("Caro")]);
+    assert_eq!((mine.recents.len(), mine.signatures.len()), (3, 2));
+    // Cada preferencia vale según quién la cambió, sin tocarle el tema a la ventana que está abierta.
+    assert!(all.dark && all.panel == 333.0 && !mine.dark);
+}

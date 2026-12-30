@@ -338,7 +338,8 @@ impl Editor {
             }
             if few {
                 let at = o + vec2(6.0, total - 62.0);
-                let g = ui.painter().layout("Lo que agregues aparece acá, arriba de todo. Abrí el contenido original para ver cada texto e imagen del PDF.".into(), theme::body(12.5), c.muted, w - 12.0);
+                let inside = if all.iter().any(|l| l.row == Row::Base) { " Abrí el contenido original para ver cada texto e imagen del PDF." } else { "" };
+                let g = ui.painter().layout(format!("Lo que agregues aparece acá, arriba de todo.{inside}"), theme::body(12.5), c.muted, w - 12.0);
                 ui.painter().galley(at, g, c.muted);
             }
             // Raya que marca dónde va a caer.
