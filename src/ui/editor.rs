@@ -450,7 +450,7 @@ impl Editor {
         // Lo que se está mirando desde un panel se ve en la hoja recién en el próximo cuadro.
         if tried != (ed.canvas.trial.is_some(), ed.canvas.extra.is_some(), ed.canvas.point) { ctx.request_repaint() }
         let down = ctx.input(|i| i.pointer.any_down());
-        if ed.dirty && !down && !ed.canvas.busy() && !ctx.egui_wants_keyboard_input() { ed.commit() }
+        if ed.dirty && !down && !ed.canvas.busy() && (!ctx.egui_wants_keyboard_input() || ed.finder.focused(&ctx)) { ed.commit() }
         let queue = std::mem::take(&mut ed.queue);
         // Cito anda por el borde de abajo; donde hay una barra flotando, se sienta arriba.
         let size = if l.room == Room::Small { 66.0 } else { 92.0 };

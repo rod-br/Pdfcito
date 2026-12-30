@@ -43,6 +43,8 @@ pub(super) struct Finder {
     busy: bool,
     /// Lo último fue un reemplazo: Ctrl+Z lo deshace aunque el teclado esté acá.
     swapped: bool,
+    /// Cuántos cambió «Todas», cuándo y el documento que quedó.
+    did: Option<(usize, f64, Arc<Doc>)>,
     typed: f64,
     /// Desde cuándo se sabe que no hay ninguno.
     none: Option<f64>,
@@ -69,7 +71,7 @@ impl Finder {
     pub fn below(&self) -> Option<Pos2> {
         self.area.filter(|_| self.open).map(|r| pos2(r.center().x, r.bottom() + 14.0))
     }
-    fn focused(&self, ctx: &egui::Context) -> bool {
+    pub fn focused(&self, ctx: &egui::Context) -> bool {
         let f = ctx.memory(|m| m.focused());
         f == Some(Field::Text.id()) || f == Some(Field::With.id())
     }
@@ -230,7 +232,7 @@ impl Editor {
     }
     /// Lo encontrado corresponde al documento como está ahora.
     fn fresh(&self) -> bool {
-        !self.finder.busy && self.finder.snap.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.snap))
+        !self.finder.busy && !self.dirty && self.finder.snap.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.snap))
     }
     fn stuck(&mut self) {
         self.ask(|app, _| app.warn("Eso no se puede cambiar: tiene candado o es parte de una foto".into()));
@@ -267,18 +269,21 @@ impl Editor {
             use rayon::prelude::*;
             let make = || work.par_iter().map(|(i, h)| Ok((*i, lines::swap(&doc, *i, &h.iter().collect::<Vec<_>>(), &with, exact)?))).collect::<Res<Vec<_>>>();
             let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("Ese archivo tiene algo que no pude cambiar".into()));
-            Box::new(move |app: &mut App, _: &egui::Context| {
+            Box::new(move |app: &mut App, ctx: &egui::Context| {
                 let Some(ed) = app.ed.as_mut().filter(|e| e.uid == uid) else { return };
                 ed.finder.busy = false;
                 match made {
-                    Ok(_) if !Arc::ptr_eq(&doc, &ed.snap) => app.warn("El documento cambió mientras tanto. Probá de nuevo.".into()),
+                    Ok(_) if ed.dirty || !Arc::ptr_eq(&doc, &ed.snap) => app.warn("El documento cambió mientras tanto. Probá de nuevo.".into()),
                     Ok(list) => {
                         ed.swap_in(list);
-                        ed.finder.at = None;
+                        (ed.finder.at, ed.finder.did) = (None, Some((n, ctx.input(|i| i.time), ed.snap.clone())));
                         ed.canvas.nowhere();
-                        let left = all - n;
-                        let more = match left { 0 => String::new(), 1 => ". Uno quedó igual: tiene candado o es parte de una foto".into(), _ => format!(". {left} quedaron igual: tienen candado o son parte de una foto") };
-                        app.say(format!("{}{more}", if n == 1 { "Listo: 1 cambio".into() } else { format!("Listo: {n} cambios") }));
+                        ed.mood = Some(Act::Swap);
+                        match all - n {
+                            0 => {}
+                            1 => app.warn("Uno quedó igual: tiene candado o es parte de una foto".into()),
+                            left => app.warn(format!("{left} quedaron igual: tienen candado o son parte de una foto")),
+                        }
                     }
                     Err(e) => app.failed(e),
                 }
@@ -377,8 +382,13 @@ impl Editor {
         let (p, f) = (pal(), &self.finder);
         // En qué número se está, contando desde la primera hoja.
         let at = f.at.map(|(id, k)| self.doc.pages.iter().take_while(|p| p.id != id).filter_map(|p| f.done.get(&p.id)).map(Vec::len).sum::<usize>() + k + 1);
+        let now = ui.input(|i| i.time);
+        // Cuántos cambió se lee un rato; después, los que quedan.
+        let did = f.did.as_ref().filter(|(_, t, s)| Arc::ptr_eq(s, &self.snap) && (now - t < 2.8 || f.none.is_some())).map(|d| (d.0, d.1));
+        if let Some((_, t)) = did && now - t < 2.8 { ui.ctx().request_repaint_after(Duration::from_secs_f64((2.82 - now + t).max(0.02))) }
         let (text, tip, c) = match (&f.query, f.none) {
             (None, _) => (String::new(), "", p.muted),
+            _ if let Some((n, _)) = did => (if n == 1 { "1 cambio".into() } else { format!("{n} cambios") }, "", p.green),
             (_, Some(_)) if f.swapped => ("Listo".into(), "No queda ninguno", p.green),
             (_, Some(_)) if f.bare => ("Sin texto".into(), "", p.red),
             (_, Some(_)) => ("Nada".into(), "No está en ninguna hoja", p.red),

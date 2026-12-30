@@ -141,6 +141,7 @@ pub fn remark(a: super::Act) -> &'static [&'static str] {
         Cover => &["Yo no vi nada.", "¿Qué cosa? ¿Dónde?"],
         Lens => &["¿Estás buscando píxeles?", "Desde acá se ve hasta el arrepentimiento."],
         Seek => &["Si está, lo encuentro.", "¿Qué se te perdió?", "Olfateando…"],
+        Swap => &["Cambiados. Ni se nota.", "Uno por uno, con la patita."],
         _ => &[],
     }
 }

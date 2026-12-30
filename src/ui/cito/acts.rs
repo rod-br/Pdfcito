@@ -68,8 +68,9 @@ pub enum Act {
     /// Se prendió o se apagó la luz.
     Light(bool),
     Lens,
-    /// Te ayuda a buscar.
+    /// Te ayuda a buscar, y sella lo que se cambió todo junto.
     Seek,
+    Swap,
     Purr,
     Poke,
     Held,
@@ -186,7 +187,7 @@ impl Play {
             Act::Twice => self.twice(),
             Act::Turn(d) => self.turn(d as f32),
             Act::Rewind(d) => self.rewind(d as f32),
-            Act::Stamp => self.stamp(),
+            Act::Stamp | Act::Swap => self.stamp(),
             Act::Dye => self.dye(),
             Act::Oops => self.oops(),
             Act::Flash => self.flash(),
