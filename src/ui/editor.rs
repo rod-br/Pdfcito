@@ -185,7 +185,7 @@ impl Editor {
                     let rect = export::image_rect(&a, fit, margin, self.doc.pages[i].size);
                     let id = self.doc.id();
                     self.doc.pages[i].kind = PageKind::Blank;
-                    self.doc.pages[i].elements.insert(0, Element { id, rect, angle: 0.0, opacity: 1.0, kind: Kind::Image { asset } });
+                    self.doc.pages[i].elements.insert(0, Element::new(id, rect, Kind::Image { asset }));
                 }
             }
             self.doc.pages[i].crop(r);
@@ -230,7 +230,7 @@ impl Editor {
                 let i = self.canvas.current;
                 let w = self.doc.pages[i].size.0 * 0.6;
                 let h = export::text_height(&style, &t, w);
-                self.paste(Element { id: 0, rect: [self.doc.pages[i].size.0 * 0.2, 90.0, w, h], angle: 0.0, opacity: 1.0, kind: Kind::Text { text: t, style } }, 0.0);
+                self.paste(Element::new(0, [self.doc.pages[i].size.0 * 0.2, 90.0, w, h], Kind::Text { text: t, style }), 0.0);
             } else if let Some(e) = self.copied.clone() { self.paste(e, 14.0) }
         }
         for (k, d) in [(Key::PageDown, 1i32), (Key::PageUp, -1)] {
@@ -511,6 +511,7 @@ impl Editor {
         let mut ch = false;
         widgets::title(ui, e.label());
         match &mut e.kind {
+            Kind::Object { .. } | Kind::Adjust { .. } => {}
             Kind::Text { text, style } => {
                 ch |= ui.add(egui::TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8))).changed();
                 ch |= text_style(ui, style, &mut self.font_filter);
@@ -604,6 +605,7 @@ impl Editor {
                 widgets::muted(ui, "Movela o cambiale el tamaño desde las esquinas.");
             }
             ObjKind::Path => { widgets::title(ui, "Trazo original"); }
+            ObjKind::Group | ObjKind::Shading => {}
         }
         if obj.kind != ObjKind::Image && !ch {
             ui.add_space(4.0);

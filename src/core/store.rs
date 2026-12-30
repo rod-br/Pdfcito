@@ -52,10 +52,16 @@ pub fn unpack(bytes: &[u8]) -> Res<Doc> {
         z.by_name(n).msg(what)?.take(2 << 30).read_to_end(&mut v).msg(what)?;
         Ok(v)
     };
-    let mut d: Doc = serde_json::from_slice(&read("proyecto.json")?).msg(what)?;
+    let json = read("proyecto.json")?;
+    let mut d: Doc = serde_json::from_slice(&json).msg(what)?;
+    // Los proyectos de antes no guardaban las capas que trae el PDF.
+    let old = !json.windows(9).any(|w| w == b"\"native\":");
     let ids: Vec<u32> = d.sources.keys().copied().collect();
     for id in ids {
         let s = Source::new(d.sources[&id].name.clone(), read(&format!("pdf/{id}"))?);
+        if old {
+            d.native.extend(super::layers::read(&*s.doc()?, id));
+        }
         d.sources.insert(id, s.into());
     }
     let ids: Vec<u32> = d.assets.keys().copied().collect();

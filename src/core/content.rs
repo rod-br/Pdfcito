@@ -1,7 +1,7 @@
 //! Intérprete de contenido PDF: encuentra los textos, imágenes y trazos de una página,
 //! y reescribe el flujo con los cambios pedidos (mover, escalar, recolorear, reemplazar, borrar).
-use super::model::{ObjEdit, Rgb};
-use super::{Msg, Res, fonts};
+use super::model::{Blend, ObjEdit, Rgb};
+use super::{Msg, Res, fonts, layers};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -34,6 +34,11 @@ impl Mat {
     }
     pub fn scale(x: f64, y: f64) -> Mat {
         Mat([x, 0.0, 0.0, y, 0.0, 0.0])
+    }
+    /// Gira alrededor de un punto. Con `y` hacia abajo, los grados positivos van en sentido horario.
+    pub fn rotate(deg: f64, x: f64, y: f64) -> Mat {
+        let (s, c) = deg.to_radians().sin_cos();
+        Mat::translate(-x, -y).then(Mat([c, s, -s, c, 0.0, 0.0])).then(Mat::translate(x, y))
     }
     pub fn op(self) -> Operation {
         op("cm", &self.0)
@@ -111,17 +116,66 @@ pub enum ObjKind {
     Text { text: String, font: String, size: f32, angle: f32 },
     Image,
     Path,
+    /// Dibujo que el PDF trata como una sola cosa, por ejemplo con transparencia propia.
+    Group,
+    /// Degradado que llena su recorte.
+    Shading,
 }
 
 /// Algo que se puede tocar en la página original.
 #[derive(Clone, Debug)]
 pub struct Obj {
     pub kind: ObjKind,
+    /// La parte que se ve, ya recortada.
     pub rect: [f32; 4],
     pub color: Rgb,
     /// Distancia del borde superior a la línea de base (sólo textos).
     pub ascent: f32,
+    /// Capa propia del PDF a la que pertenece.
+    pub layer: Option<ObjectId>,
+    /// Falso si queda fuera de la hoja o de su recorte.
+    pub seen: bool,
     ops: Vec<usize>,
+    /// Estado gráfico con el que se dibuja.
+    at: u32,
+    clip: Clip,
+    /// El recorte le saca un pedazo.
+    cut: bool,
+    alpha: [f64; 2],
+}
+impl Obj {
+    /// Lugar en la pila: a mayor número, más arriba.
+    pub fn z(&self) -> usize {
+        self.ops.first().copied().unwrap_or(0)
+    }
+}
+
+/// Recorte vigente. `boxy` si es un rectángulo derecho y alcanza con su caja.
+#[derive(Clone, Copy, Debug)]
+struct Clip {
+    rect: [f32; 4],
+    boxy: bool,
+    any: bool,
+}
+const WIDE: f32 = 1e7;
+impl Clip {
+    const NONE: Clip = Clip { rect: [-WIDE, -WIDE, 2.0 * WIDE, 2.0 * WIDE], boxy: true, any: false };
+    fn holds(&self, r: [f32; 4]) -> bool {
+        const E: f32 = 0.05;
+        let c = self.rect;
+        r[0] >= c[0] - E && r[1] >= c[1] - E && r[0] + r[2] <= c[0] + c[2] + E && r[1] + r[3] <= c[1] + c[3] + E
+    }
+}
+
+/// Un paso del estado gráfico. Encadenados hacia atrás dicen todo lo que rige en un punto del flujo.
+enum Step {
+    /// Abre un nivel (`q`).
+    Save,
+    Op(u32),
+    /// Trazado de un recorte, del primer punto al operador que lo cierra.
+    Clip(u32, u32),
+    /// Efecto de un operador que hace más de una cosa.
+    Made(Operation),
 }
 
 struct Show {
@@ -133,16 +187,21 @@ struct Show {
     adv: f64,
     fill: Vec<Operation>,
     stroke: Vec<Operation>,
+    at: u32,
 }
 
 pub struct PageContent {
     ops: Vec<Operation>,
     pub resources: Dictionary,
     pub objects: Vec<Obj>,
+    pub geom: Geom,
     shows: HashMap<usize, Show>,
     ctms: HashMap<usize, Mat>,
     fonts: HashMap<Vec<u8>, Arc<Font>>,
-    geom: Geom,
+    /// `(anterior, paso)`. El 0 es la hoja limpia.
+    trail: Vec<(u32, Step)>,
+    /// Estado al cerrar cada bloque de texto.
+    ends: HashMap<usize, u32>,
 }
 
 struct Font {
@@ -274,6 +333,9 @@ struct Gs {
     tl: f64,
     tr: f64,
     ts: f64,
+    at: u32,
+    clip: Clip,
+    alpha: [f64; 2],
 }
 
 fn rgb_of(v: &[f64], tint: bool) -> Option<Rgb> {
@@ -304,13 +366,37 @@ fn lookup<'a>(doc: &'a Document, res: &'a Dictionary, cat: &[u8], name: &[u8]) -
     res.get(cat).ok()?.as_dict().ok()?.get_deref(name, doc).ok()
 }
 
+/// Recursos que nombra un operador: categoría y a partir de qué operando.
+fn named(op: &str) -> Option<(&'static [u8], usize)> {
+    Some(match op {
+        "Tf" => (b"Font", 0),
+        "Do" => (b"XObject", 0),
+        "gs" => (b"ExtGState", 0),
+        "cs" | "CS" => (b"ColorSpace", 0),
+        "sh" => (b"Shading", 0),
+        "scn" | "SCN" => (b"Pattern", 0),
+        "BDC" | "DP" => (b"Properties", 1),
+        _ => return None,
+    })
+}
+
+/// La marca de capa de un `BDC /OC /Nombre`, sin resolver.
+fn mark<'a>(res: &'a Dictionary, o: &Operation) -> Option<&'a Object> {
+    let [Object::Name(tag), Object::Name(n)] = o.operands.as_slice() else { return None };
+    (tag == b"OC").then(|| res.get(b"Properties").ok()?.as_dict().ok()?.get(n).ok())?
+}
+
 /// Reemplaza los formularios (`Do` de un Form XObject) por su contenido, para poder editarlo.
 fn inline_forms(doc: &Document, ops: Vec<Operation>, res: &mut Dictionary, count: &mut usize, depth: usize) -> Vec<Operation> {
     let sensitive = ops.iter().any(|o| {
         o.operator == "gs"
             && o.operands.first().and_then(|n| n.as_name().ok()).and_then(|n| lookup(doc, res, b"ExtGState", n)).and_then(|g| g.as_dict().ok()).is_some_and(|g| {
                 let alpha = |k: &[u8]| g.get_deref(k, doc).ok().and_then(|o| o.as_float_f64().ok()).is_some_and(|a| a < 1.0);
-                alpha(b"ca") || alpha(b"CA") || g.get_deref(b"SMask", doc).is_ok_and(|m| m.as_dict().is_ok())
+                let mixes = g.get_deref(b"BM", doc).is_ok_and(|b| {
+                    let first = b.as_array().ok().and_then(|a| a.first()).unwrap_or(b);
+                    first.as_name().is_ok_and(|n| n != b"Normal" && n != b"Compatible")
+                });
+                mixes || alpha(b"ca") || alpha(b"CA") || g.get_deref(b"SMask", doc).is_ok_and(|m| m.as_dict().is_ok())
             })
     });
     let mut out = Vec::with_capacity(ops.len());
@@ -320,7 +406,6 @@ fn inline_forms(doc: &Document, ops: Vec<Operation>, res: &mut Dictionary, count
             .flatten()
             .filter(|s| {
                 s.dict.get_deref(b"Subtype", doc).and_then(|n| n.as_name()).is_ok_and(|n| n == b"Form")
-                    && !s.dict.has(b"OC")
                     && !(sensitive && s.dict.has(b"Group"))
             })
             .and_then(|s| Content::decode(&s.get_plain_content().ok()?).ok().map(|c| (s.dict.clone(), c.operations)));
@@ -341,6 +426,11 @@ fn inline_forms(doc: &Document, ops: Vec<Operation>, res: &mut Dictionary, count
                 }
             }
         };
+        // Un formulario que es una capa sigue siéndolo.
+        let layer = dict.get(b"OC").ok().cloned();
+        if layer.is_some() {
+            out.push(Operation::new("BDC", vec!["OC".into(), Object::Name(format!("{prefix}OC").into_bytes())]));
+        }
         out.push(Operation::new("q", vec![]));
         if let Ok(m) = dict.get_deref(b"Matrix", doc) {
             let m = floats(doc, m);
@@ -360,18 +450,23 @@ fn inline_forms(doc: &Document, ops: Vec<Operation>, res: &mut Dictionary, count
                 "q" => open += 1,
                 "Q" if open == 0 => continue,
                 "Q" => open -= 1,
-                "Tf" => i.operands.iter_mut().take(1).for_each(|n| rename(n, b"Font")),
-                "Do" => i.operands.iter_mut().take(1).for_each(|n| rename(n, b"XObject")),
-                "gs" => i.operands.iter_mut().take(1).for_each(|n| rename(n, b"ExtGState")),
-                "cs" | "CS" => i.operands.iter_mut().take(1).for_each(|n| rename(n, b"ColorSpace")),
-                "sh" => i.operands.iter_mut().take(1).for_each(|n| rename(n, b"Shading")),
-                "scn" | "SCN" => i.operands.iter_mut().for_each(|n| rename(n, b"Pattern")),
-                "BDC" | "DP" => i.operands.iter_mut().skip(1).for_each(|n| rename(n, b"Properties")),
                 _ => {}
+            }
+            if let Some((cat, skip)) = named(&i.operator) {
+                i.operands.iter_mut().skip(skip).for_each(|n| rename(n, cat));
             }
             out.push(i);
         }
         (0..=open).for_each(|_| out.push(Operation::new("Q", vec![])));
+        if let Some(oc) = layer {
+            out.push(Operation::new("EMC", vec![]));
+            if !res.has(b"Properties") {
+                res.set("Properties", Dictionary::new());
+            }
+            if let Ok(d) = res.get_mut(b"Properties").and_then(|d| d.as_dict_mut()) {
+                d.set(format!("{prefix}OC"), oc);
+            }
+        }
         for cat in CATEGORIES {
             let Some(src) = fres.get(cat).and_then(|d| d.as_dict()).ok().cloned() else { continue };
             if !res.has(cat) {
@@ -411,10 +506,12 @@ impl PageContent {
             ops,
             resources,
             objects: vec![],
+            geom,
             shows: HashMap::new(),
             ctms: HashMap::new(),
             fonts: HashMap::new(),
-            geom,
+            trail: vec![(0, Step::Save)],
+            ends: HashMap::new(),
         };
         pc.interpret(doc);
         Ok(pc)
@@ -425,8 +522,21 @@ impl PageContent {
         let mut gs = Gs {
             ctm: Mat::ID, fill: [0; 3], stroke: [0; 3], fill_ops: vec![], stroke_ops: vec![], tint: [false; 2],
             lw: 1.0, font: vec![], fs: 0.0, tc: 0.0, tw: 0.0, tz: 1.0, tl: 0.0, tr: 0.0, ts: 0.0,
+            at: 0, clip: Clip::NONE, alpha: [1.0; 2],
         };
         let mut stack: Vec<Gs> = vec![];
+        let page = {
+            let b = self.geom.bbox;
+            bounds(&[(b[0], b[1]), (b[2], b[3])].map(|p| base.at(p.0, p.1)), 0.0)
+        };
+        let mut trail = std::mem::take(&mut self.trail);
+        let mut step = |gs: &mut Gs, s: Step| {
+            trail.push((gs.at, s));
+            gs.at = trail.len() as u32 - 1;
+        };
+        // Capas marcadas que siguen abiertas.
+        let mut marks: Vec<Option<ObjectId>> = vec![];
+        let mut fills: Vec<Obj> = vec![];
         let (mut tm, mut lm) = (Mat::ID, Mat::ID);
         let mut run: Option<Run> = None;
         let mut path: Option<(usize, Vec<(f64, f64)>)> = None;
@@ -440,9 +550,23 @@ impl PageContent {
             let mut point = |x: f64, y: f64| {
                 path.get_or_insert_with(|| (i, vec![])).1.push(gs.ctm.then(base).at(x, y));
             };
+            let layer = marks.iter().rev().flatten().next().copied();
             match o.operator.as_str() {
-                "q" => stack.push(gs.clone()),
+                "q" => {
+                    stack.push(gs.clone());
+                    step(&mut gs, Step::Save);
+                }
                 "Q" => gs = stack.pop().unwrap_or(gs),
+                "BMC" => marks.push(None),
+                "BDC" => marks.push(mark(&self.resources, o).and_then(|m| layers::owner(doc, m))),
+                "EMC" => { marks.pop(); }
+                "gs" => {
+                    if let Some(g) = name().and_then(|n| lookup(doc, &self.resources, b"ExtGState", n)).and_then(|g| g.as_dict().ok()) {
+                        for (k, key) in [b"ca", b"CA"].into_iter().enumerate() {
+                            if let Some(a) = g.get_deref(key, doc).ok().and_then(|v| v.as_float_f64().ok()) { gs.alpha[k] = a }
+                        }
+                    }
+                }
                 "cm" if a.len() == 6 => gs.ctm = Mat([a[0], a[1], a[2], a[3], a[4], a[5]]).then(gs.ctm),
                 "w" => gs.lw = n(0),
                 "cs" | "CS" => {
@@ -481,16 +605,30 @@ impl PageContent {
                 }
                 "h" => point(cur.0, cur.1),
                 "W" | "W*" => clip = true,
-                "n" => { path = None; clip = false }
-                "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
-                    if let (Some((start, pts)), false) = (path.take(), clip) {
-                        let strokes = !matches!(o.operator.as_str(), "f" | "F" | "f*");
-                        let pad = if strokes { (gs.lw * gs.ctm.0[0].hypot(gs.ctm.0[1]) / 2.0).max(0.3) } else { 0.0 };
-                        let color = if o.operator.eq_ignore_ascii_case("s") { gs.stroke } else { gs.fill };
-                        self.ctms.insert(start, gs.ctm);
-                        self.objects.push(Obj { kind: ObjKind::Path, rect: bounds(&pts, pad), color, ascent: 0.0, ops: (start..=i).collect() });
+                "n" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+                    if let Some((start, pts)) = path.take() {
+                        if clip {
+                            let m = gs.ctm.then(base).0;
+                            let shapes = ops[start..=i].iter().filter(|o| matches!(o.operator.as_str(), "re" | "m" | "l" | "c" | "v" | "y"));
+                            let straight = (m[1].abs() + m[2].abs()).min(m[0].abs() + m[3].abs()) < 1e-6;
+                            gs.clip.boxy &= straight && shapes.map(|o| o.operator.as_str()).eq(["re"]);
+                            gs.clip.rect = common(gs.clip.rect, bounds(&pts, 0.0));
+                            gs.clip.any = true;
+                            step(&mut gs, Step::Clip(start as u32, i as u32));
+                        } else if o.operator != "n" {
+                            let strokes = !matches!(o.operator.as_str(), "f" | "F" | "f*");
+                            let pad = if strokes { (gs.lw * gs.ctm.0[0].hypot(gs.ctm.0[1]) / 2.0).max(0.3) } else { 0.0 };
+                            let color = if o.operator.eq_ignore_ascii_case("s") { gs.stroke } else { gs.fill };
+                            self.ctms.insert(start, gs.ctm);
+                            self.objects.push(made(ObjKind::Path, bounds(&pts, pad), color, (start..=i).collect(), &gs, layer, page));
+                        }
                     }
                     clip = false;
+                }
+                // Llena todo lo que deja ver el recorte.
+                "sh" => {
+                    self.ctms.insert(i, gs.ctm);
+                    fills.push(made(ObjKind::Shading, common(gs.clip.rect, page), [128; 3], vec![i], &gs, layer, page));
                 }
                 "Do" | "BI" => {
                     let image = o.operator == "BI" || name().and_then(|n| lookup(doc, &self.resources, b"XObject", n)).is_some();
@@ -511,11 +649,15 @@ impl PageContent {
                             None => (m, [0.0, 0.0, 1.0, 1.0]),
                         };
                         let pts = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])].map(|p| m.at(p.0, p.1));
+                        let own = name().filter(|_| o.operator == "Do").and_then(|n| lookup(doc, &self.resources, b"XObject", n)).and_then(|x| x.as_stream().ok());
+                        let layer = own.and_then(|s| layers::owner(doc, s.dict.get(b"OC").ok()?)).or(layer);
+                        let kind = if form.is_some() { ObjKind::Group } else { ObjKind::Image };
                         self.ctms.insert(i, gs.ctm);
-                        self.objects.push(Obj { kind: ObjKind::Image, rect: bounds(&pts, 0.0), color: [128; 3], ascent: 0.0, ops: vec![i] });
+                        self.objects.push(made(kind, bounds(&pts, 0.0), [128; 3], vec![i], &gs, layer, page));
                     }
                 }
                 "BT" => (tm, lm) = (Mat::ID, Mat::ID),
+                "ET" => { self.ends.insert(i, gs.at); }
                 "Tc" => gs.tc = n(0),
                 "Tw" => gs.tw = n(0),
                 "Tz" => gs.tz = n(0) / 100.0,
@@ -534,14 +676,21 @@ impl PageContent {
                     }
                 }
                 "Td" | "TD" => {
-                    if o.operator == "TD" { gs.tl = -n(1) }
+                    if o.operator == "TD" {
+                        gs.tl = -n(1);
+                        step(&mut gs, Step::Made(op("TL", &[-n(1)])));
+                    }
                     lm = Mat::translate(n(0), n(1)).then(lm);
                     tm = lm;
                 }
                 "Tm" if a.len() == 6 => { lm = Mat([a[0], a[1], a[2], a[3], a[4], a[5]]); tm = lm }
                 "T*" => { lm = Mat::translate(0.0, -gs.tl).then(lm); tm = lm }
                 "Tj" | "TJ" | "'" | "\"" => {
-                    if o.operator == "\"" { gs.tw = n(0); gs.tc = n(1) }
+                    if o.operator == "\"" {
+                        (gs.tw, gs.tc) = (n(0), n(1));
+                        step(&mut gs, Step::Made(op("Tw", &[n(0)])));
+                        step(&mut gs, Step::Made(op("Tc", &[n(1)])));
+                    }
                     if matches!(o.operator.as_str(), "'" | "\"") {
                         lm = Mat::translate(0.0, -gs.tl).then(lm);
                         tm = lm;
@@ -569,7 +718,7 @@ impl PageContent {
                     self.shows.insert(i, Show {
                         tm, ctm: gs.ctm, font: gs.font.clone(),
                         st: [gs.fs, gs.tc, gs.tw, gs.tz, gs.tr, gs.ts], adv: tx,
-                        fill: gs.fill_ops.clone(), stroke: gs.stroke_ops.clone(),
+                        fill: gs.fill_ops.clone(), stroke: gs.stroke_ops.clone(), at: gs.at,
                     });
                     let m = tm.then(gs.ctm).then(base);
                     let (o0, o1) = (m.at(0.0, gs.ts), m.at(tx, gs.ts));
@@ -597,7 +746,7 @@ impl PageContent {
                         let d = (o0.0 - r.end.0, o0.1 - r.end.1);
                         let along = d.0 * dir.0 + d.1 * dir.1;
                         let across = (d.0 * dir.1 - d.1 * dir.0).abs();
-                        let same = r.font == gs.font && r.obj.color == color && (r.size - size).abs() < 0.05
+                        let same = r.font == gs.font && r.obj.color == color && r.obj.layer == layer && (r.size - size).abs() < 0.05
                             && (r.dir.0 - dir.0).abs() + (r.dir.1 - dir.1).abs() < 0.01;
                         if same && across < size * 0.1 && (-0.4 * size..0.9 * size).contains(&along) {
                             if along > size * 0.16 && !r.obj_text().ends_with(' ') && !text.starts_with(' ') {
@@ -612,15 +761,18 @@ impl PageContent {
                         self.objects.extend(run.take().map(|r| r.obj));
                     }
                     let angle = dir.1.atan2(dir.0).to_degrees() as f32;
-                    run = Some(Run {
-                        obj: Obj { kind: ObjKind::Text { text, font: font.name.clone(), size: size as f32, angle }, rect: b, color, ascent: (font.asc * size) as f32, ops: vec![i] },
-                        font: gs.font.clone(), dir, end: o1, size,
-                    });
+                    let kind = ObjKind::Text { text, font: font.name.clone(), size: size as f32, angle };
+                    let obj = Obj { rect: b, ascent: (font.asc * size) as f32, ..made(kind, b, color, vec![i], &gs, layer, page) };
+                    run = Some(Run { obj, font: gs.font.clone(), dir, end: o1, size });
                 }
                 _ => {}
             }
+            if STATE.contains(&o.operator.as_str()) { step(&mut gs, Step::Op(i as u32)) }
         }
         self.objects.extend(run.map(|r| r.obj));
+        // Al final: así los números de los demás objetos no dependen de cuántos degradados haya.
+        self.objects.extend(fills);
+        self.trail = trail;
         self.ops = ops;
     }
 
@@ -671,70 +823,247 @@ impl PageContent {
         show.is_some_and(|s| self.encode(&s.font, text).is_some())
     }
 
-    /// Flujo de contenido con las ediciones aplicadas.
-    pub fn rewrite(&self, edits: &[ObjEdit]) -> Res<Vec<u8>> {
+    /// Operaciones que rearman el estado gráfico de un punto del flujo, sin lo que quedó pisado.
+    /// Con `levels` respeta los `q` abiertos; si no, lo deja en un solo nivel.
+    fn replay(&self, at: u32, levels: bool) -> Vec<Operation> {
+        let mut chain: Vec<Vec<Operation>> = vec![];
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        // Color de relleno y de trazo: 0 falta, 1 está pero le falta su espacio de color, 2 completo.
+        let mut color = [0u8; 2];
+        let mut k = at;
+        while k != 0 {
+            let (prev, step) = &self.trail[k as usize];
+            k = *prev;
+            let o = match step {
+                Step::Save => {
+                    if levels {
+                        chain.push(vec![op("q", &[])]);
+                        seen.clear();
+                        color = [0; 2];
+                    }
+                    continue;
+                }
+                Step::Clip(a, b) => {
+                    let mut v = self.ops[*a as usize..*b as usize].to_vec();
+                    v.push(op("n", &[]));
+                    chain.push(v);
+                    continue;
+                }
+                Step::Op(i) => &self.ops[*i as usize],
+                Step::Made(o) => o,
+            };
+            let name = o.operator.as_str();
+            let keep = match name {
+                "cm" => true,
+                "g" | "rg" | "k" | "cs" | "sc" | "scn" | "G" | "RG" | "K" | "CS" | "SC" | "SCN" => {
+                    let c = &mut color[name.starts_with(|c: char| c.is_uppercase()) as usize];
+                    let old = *c;
+                    *c = if name.to_ascii_lowercase().starts_with("sc") { old.max(1) } else { 2 };
+                    *c > old
+                }
+                "gs" => seen.insert([b"gs ", o.operands.first().and_then(|n| n.as_name().ok()).unwrap_or_default()].concat()),
+                _ => seen.insert(name.into()),
+            };
+            if keep { chain.push(vec![o.clone()]) }
+        }
+        chain.into_iter().rev().flatten().collect()
+    }
+
+    /// Cambio de lugar, tamaño y giro de un objeto, en el espacio de usuario de la página.
+    fn shift(&self, o: &Obj, e: &ObjEdit) -> Mat {
+        let (x, y) = (o.rect[0] as f64, o.rect[1] as f64);
+        let r = e.apply(o.rect).map(|v| v as f64);
+        let m = Mat::translate(-x, -y).then(Mat::scale(e.s.0 as f64, e.s.1 as f64)).then(Mat::translate(r[0], r[1]));
+        let m = if e.angle == 0.0 { m } else { m.then(Mat::rotate(e.angle as f64, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)) };
+        let b = self.geom.to_base;
+        b.then(m).then(b.inv())
+    }
+
+    /// Opacidad, fusión y color pedidos. Los estados nuevos quedan anotados en `own`.
+    fn paint(&self, o: &Obj, e: &ObjEdit, own: &mut Dictionary) -> Vec<Operation> {
+        let mut out = vec![];
+        if e.opacity < 0.999 || e.blend != Blend::Normal {
+            let [f, s] = o.alpha.map(|a| a * e.opacity as f64);
+            let name = format!("PcE{}_{}_{:?}", (f * 1000.0) as u32, (s * 1000.0) as u32, e.blend);
+            let mut d = lopdf::dictionary! { "Type" => "ExtGState", "ca" => num(f), "CA" => num(s) };
+            if e.blend != Blend::Normal { d.set("BM", Object::Name(format!("{:?}", e.blend).into_bytes())) }
+            own.set(name.clone(), d);
+            out.push(Operation::new("gs", vec![Object::Name(name.into_bytes())]));
+        }
+        if let Some(c) = e.color { out.extend([color_op("rg", c), color_op("RG", c)]) }
+        out
+    }
+
+    /// Un renglón, con su texto original o el nuevo.
+    fn write(&self, i: usize, e: &ObjEdit) -> Res<Vec<Operation>> {
+        let s = &self.shows[&i];
+        let shown = match &e.text {
+            Some(t) => self.encode(&s.font, t).ok_or("Falta un carácter en la fuente original")?,
+            None => match self.ops[i].operands.last() {
+                Some(Object::Array(v)) => v.clone(),
+                Some(s) => vec![s.clone()],
+                None => vec![],
+            },
+        };
+        Ok(vec![
+            op("BT", &[]),
+            Operation::new("Tf", vec![Object::Name(s.font.clone()), num(s.st[0])]),
+            op("Tc", &[s.st[1]]), op("Tw", &[s.st[2]]), op("Tz", &[s.st[3] * 100.0]), op("Tr", &[s.st[4]]), op("Ts", &[s.st[5]]), op("Tm", &s.tm.0),
+            Operation::new("TJ", vec![Object::Array(shown)]),
+            op("ET", &[]),
+        ])
+    }
+
+    /// Dibuja un objeto partiendo de la hoja limpia: lleva consigo su recorte, sus colores y su estado.
+    fn draw(&self, o: &Obj, e: &ObjEdit, own: &mut Dictionary) -> Res<Vec<Operation>> {
+        let mut out = vec![op("q", &[])];
+        if e.moved() { out.push(self.shift(o, e).op()) }
+        let lines: Vec<usize> = o.ops.iter().copied().filter(|i| self.shows.contains_key(i)).collect();
+        if lines.is_empty() {
+            out.extend(self.replay(o.at, false));
+            out.extend(self.paint(o, e, own));
+            out.extend(o.ops.iter().map(|i| self.ops[*i].clone()));
+        }
+        // Un texto nuevo va entero en el primer renglón.
+        for i in lines.into_iter().take(if e.text.is_some() { 1 } else { usize::MAX }) {
+            out.push(op("q", &[]));
+            out.extend(self.replay(self.shows[&i].at, false));
+            out.extend(self.paint(o, e, own));
+            out.extend(self.write(i, e)?);
+            out.push(op("Q", &[]));
+        }
+        out.push(op("Q", &[]));
+        Ok(out)
+    }
+
+    /// Un objeto suelto, en el espacio de usuario de la página, y sólo los recursos que usa.
+    pub fn alone(&self, e: &ObjEdit) -> Res<(Vec<Operation>, Dictionary)> {
+        let o = self.objects.get(e.obj).ok_or("Ese objeto ya no está en el PDF")?;
+        let still = ObjEdit { d: (0.0, 0.0), s: (1.0, 1.0), angle: 0.0, opacity: 1.0, blend: Blend::Normal, ..e.clone() };
+        let ops = self.draw(o, &still, &mut Dictionary::new())?;
+        let mut res = Dictionary::new();
+        for o in &ops {
+            let Some((cat, skip)) = named(&o.operator) else { continue };
+            for n in o.operands.iter().skip(skip).filter_map(|n| n.as_name().ok()) {
+                let Some(v) = self.resources.get(cat).ok().and_then(|d| d.as_dict().ok()?.get(n).ok()) else { continue };
+                if !res.has(cat) { res.set(cat, Dictionary::new()) }
+                if let Ok(d) = res.get_mut(cat).and_then(|d| d.as_dict_mut()) { d.set(n, v.clone()) }
+            }
+        }
+        Ok((ops, res))
+    }
+
+    /// ¿Hay que sacarlo de su recorte para moverlo? Si no, desaparecería al salir de él.
+    fn trapped(&self, o: &Obj, e: &ObjEdit) -> bool {
+        if !o.clip.any || !e.moved() { return false }
+        let [x, y, w, h] = e.apply(o.rect);
+        let (s, c) = e.angle.to_radians().sin_cos();
+        let (tw, th) = (w.abs() * c.abs() + h.abs() * s.abs(), w.abs() * s.abs() + h.abs() * c.abs());
+        o.cut || !o.clip.boxy || !o.clip.holds([x + (w - tw) / 2.0, y + (h - th) / 2.0, tw, th])
+    }
+
+    /// Flujo de contenido con las ediciones aplicadas, y los recursos que necesita.
+    /// Con `state`, lo que está en una capa apagada se saca de verdad.
+    pub fn rewrite(&self, edits: &[ObjEdit], state: Option<&layers::State>) -> Res<(Vec<u8>, Dictionary)> {
         let mut plan: HashMap<usize, (usize, &ObjEdit)> = HashMap::new();
         for e in edits.iter().filter(|e| !e.is_noop()) {
             if let Some(o) = self.objects.get(e.obj) {
                 plan.extend(o.ops.iter().map(|i| (*i, (e.obj, e))));
             }
         }
-        let b = self.geom.to_base;
+        let wrap = plan.values().any(|(id, e)| !e.gone() && self.trapped(&self.objects[*id], e));
+        let mut own = Dictionary::new();
         let mut out = Vec::with_capacity(self.ops.len() + 64);
-        let mut after: Vec<Operation> = vec![];
+        if wrap { out.push(op("q", &[])) }
+        // Sale de todos los niveles abiertos, dibuja, y vuelve a entrar con el mismo estado.
+        let detour = |at: u32, body: Vec<Operation>, out: &mut Vec<Operation>| {
+            let back = self.replay(at, true);
+            let open = back.iter().filter(|o| o.operator == "q").count() + 1;
+            out.extend(std::iter::repeat_n(op("Q", &[]), open));
+            out.extend(body);
+            out.push(op("q", &[]));
+            out.extend(back);
+        };
+        let hole = |s: &Show, o: &Operation, out: &mut Vec<Operation>| {
+            // En lugar del texto queda sólo su avance, así lo que sigue no se mueve.
+            if o.operator == "\"" && o.operands.len() == 3 {
+                out.push(Operation::new("Tw", vec![o.operands[0].clone()]));
+                out.push(Operation::new("Tc", vec![o.operands[1].clone()]));
+            }
+            if matches!(o.operator.as_str(), "'" | "\"") { out.push(op("T*", &[])) }
+            let unit = s.st[0] * s.st[3];
+            if unit.abs() > 1e-9 {
+                out.push(Operation::new("TJ", vec![Object::Array(vec![num(-s.adv / unit * 1000.0)])]));
+            }
+        };
+        // Lo que se dibuja recién al cerrar el bloque de texto: en el lugar, y saliendo del recorte.
+        let (mut after, mut far): (Vec<Operation>, Vec<Operation>) = (vec![], vec![]);
+        let mut marks: Vec<bool> = vec![];
+        let mut depth = 0usize;
         let mut i = 0;
         while i < self.ops.len() {
             let o = &self.ops[i];
+            let name = o.operator.as_str();
+            match name {
+                "BMC" => marks.push(true),
+                "BDC" => marks.push(state.is_none_or(|s| mark(&self.resources, o).is_none_or(|m| s.shows(m)))),
+                "EMC" => { marks.pop(); }
+                "q" => depth += 1,
+                // Un cierre de más se llevaría puesto el nivel propio.
+                "Q" if depth == 0 && wrap => { i += 1; continue }
+                "Q" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if let Some(s) = state.filter(|_| marks.contains(&false) || name == "Do") {
+                let off = marks.contains(&false) || o.operands.first().and_then(|n| {
+                    let x = lookup(s.doc, &self.resources, b"XObject", n.as_name().ok()?)?.as_stream().ok()?;
+                    x.dict.get(b"OC").ok()
+                }).is_some_and(|oc| !s.shows(oc));
+                if off {
+                    let drop = match name {
+                        "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => { out.push(op("n", &[])); true }
+                        "Do" | "BI" | "sh" => true,
+                        "Tj" | "TJ" | "'" | "\"" => { if let Some(s) = self.shows.get(&i) { hole(s, o, &mut out) } true }
+                        _ => false,
+                    };
+                    if drop { i += 1; continue }
+                }
+            }
             let Some((id, e)) = plan.get(&i) else {
                 out.push(o.clone());
-                if o.operator == "ET" { out.append(&mut after) }
+                if name == "ET" {
+                    out.append(&mut after);
+                    if !far.is_empty() { detour(self.ends[&i], std::mem::take(&mut far), &mut out) }
+                }
                 i += 1;
                 continue;
             };
             let obj = &self.objects[*id];
-            let (rx, ry) = (obj.rect[0] as f64, obj.rect[1] as f64);
-            let eb = Mat::translate(-rx, -ry)
-                .then(Mat::scale(e.s.0 as f64, e.s.1 as f64))
-                .then(Mat::translate(rx + e.d.0 as f64, ry + e.d.1 as f64));
-            let user = b.then(eb).then(b.inv());
-            let local = |ctm: Mat| ctm.then(user).then(ctm.inv()).op();
+            let far_away = self.trapped(obj, e);
             if let Some(s) = self.shows.get(&i) {
-                // En su lugar queda sólo el avance, así el texto que sigue no se mueve.
-                if o.operator == "\"" && o.operands.len() == 3 {
-                    out.push(Operation::new("Tw", vec![o.operands[0].clone()]));
-                    out.push(Operation::new("Tc", vec![o.operands[1].clone()]));
-                }
-                if matches!(o.operator.as_str(), "'" | "\"") { out.push(op("T*", &[])) }
-                let unit = s.st[0] * s.st[3];
-                if unit.abs() > 1e-9 {
-                    out.push(Operation::new("TJ", vec![Object::Array(vec![num(-s.adv / unit * 1000.0)])]));
-                }
+                hole(s, o, &mut out);
                 let first = obj.ops.first() == Some(&i);
-                if !e.delete && (e.text.is_none() || first) {
-                    let shown = match &e.text {
-                        Some(t) => self.encode(&s.font, t).ok_or("Falta un carácter en la fuente original")?,
-                        None => match o.operands.last() {
-                            Some(Object::Array(v)) => v.clone(),
-                            Some(s) => vec![s.clone()],
-                            None => vec![],
-                        },
-                    };
-                    after.extend([op("q", &[]), local(s.ctm)]);
+                if !e.gone() && far_away {
+                    if first { far.extend(self.draw(obj, e, &mut own)?) }
+                } else if !e.gone() && (e.text.is_none() || first) {
+                    after.push(op("q", &[]));
+                    if e.moved() { after.push(s.ctm.then(self.shift(obj, e)).then(s.ctm.inv()).op()) }
                     after.extend(s.fill.iter().chain(&s.stroke).cloned());
-                    if let Some(c) = e.color { after.extend([color_op("rg", c), color_op("RG", c)]) }
-                    after.push(op("BT", &[]));
-                    after.push(Operation::new("Tf", vec![Object::Name(s.font.clone()), num(s.st[0])]));
-                    after.extend([op("Tc", &[s.st[1]]), op("Tw", &[s.st[2]]), op("Tz", &[s.st[3] * 100.0])]);
-                    after.extend([op("Tr", &[s.st[4]]), op("Ts", &[s.st[5]]), op("Tm", &s.tm.0)]);
-                    after.push(Operation::new("TJ", vec![Object::Array(shown)]));
-                    after.extend([op("ET", &[]), op("Q", &[])]);
+                    after.extend(self.paint(obj, e, &mut own));
+                    after.extend(self.write(i, e)?);
+                    after.push(op("Q", &[]));
                 }
                 i += 1;
             } else {
                 let end = *obj.ops.last().unwrap();
-                if !e.delete {
-                    out.extend([op("q", &[]), local(self.ctms[&i])]);
-                    if let Some(c) = e.color { out.extend([color_op("rg", c), color_op("RG", c)]) }
+                if !e.gone() && far_away {
+                    let body = self.draw(obj, e, &mut own)?;
+                    detour(obj.at, body, &mut out);
+                } else if !e.gone() {
+                    let m = self.ctms[&i];
+                    out.push(op("q", &[]));
+                    if e.moved() { out.push(m.then(self.shift(obj, e)).then(m.inv()).op()) }
+                    out.extend(self.paint(obj, e, &mut own));
                     out.extend(self.ops[i..=end].iter().cloned());
                     out.push(op("Q", &[]));
                 }
@@ -742,7 +1071,14 @@ impl PageContent {
             }
         }
         out.append(&mut after);
-        Content { operations: out }.encode().msg("No pude escribir el contenido")
+        if wrap { out.extend(std::iter::repeat_n(op("Q", &[]), depth + 1)) }
+        let mut res = self.resources.clone();
+        if !own.is_empty() {
+            let mut d = res.get(b"ExtGState").ok().and_then(|d| d.as_dict().ok()).cloned().unwrap_or_default();
+            d.extend(&own);
+            res.set("ExtGState", d);
+        }
+        Ok((Content { operations: out }.encode().msg("No pude escribir el contenido")?, res))
     }
 
     /// Texto de la página, en orden de lectura aproximado.
@@ -790,6 +1126,25 @@ impl Run {
     }
 }
 
+/// Operadores que cambian el estado gráfico y nada más.
+const STATE: [&str; 28] = [
+    "cm", "w", "J", "j", "M", "d", "ri", "i", "gs", "cs", "CS", "sc", "scn", "SC", "SCN", "g", "rg", "k", "G", "RG", "K", "Tf", "Tc", "Tw", "Tz", "TL", "Tr", "Ts",
+];
+
+fn made(kind: ObjKind, full: [f32; 4], color: Rgb, ops: Vec<usize>, gs: &Gs, layer: Option<ObjectId>, page: [f32; 4]) -> Obj {
+    let r = common(full, gs.clip.rect);
+    let on = common(r, page);
+    let seen = r[2] >= 0.0 && r[3] >= 0.0 && on[2] >= 0.0 && on[3] >= 0.0;
+    // Lo que no se ve conserva su caja entera, para no dejar una medida imposible.
+    let rect = if r[2] > 0.0 && r[3] > 0.0 { r } else { full };
+    Obj { kind, rect, color, ascent: 0.0, layer, seen, ops, at: gs.at, clip: gs.clip, cut: !gs.clip.holds(full), alpha: gs.alpha }
+}
+
+/// Intersección. Sin nada en común, el ancho o el alto quedan negativos.
+fn common(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let (x, y) = (a[0].max(b[0]), a[1].max(b[1]));
+    [x, y, (a[0] + a[2]).min(b[0] + b[2]) - x, (a[1] + a[3]).min(b[1] + b[3]) - y]
+}
 fn bounds(pts: &[(f64, f64)], pad: f64) -> [f32; 4] {
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     for (x, y) in pts {

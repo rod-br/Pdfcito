@@ -75,7 +75,7 @@ impl Flow {
     }
     fn push(&mut self, rect: [f32; 4], kind: Kind) {
         let id = self.doc.id();
-        self.doc.pages.last_mut().unwrap().elements.push(Element { id, rect, angle: 0.0, opacity: 1.0, kind });
+        self.doc.pages.last_mut().unwrap().elements.push(Element::new(id, rect, kind));
     }
     fn text(&mut self, x: f32, y: f32, text: String, style: TextStyle) {
         // Ancho de sobra: el corte de línea ya está resuelto acá.

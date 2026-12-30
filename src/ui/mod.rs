@@ -1,4 +1,5 @@
 //! Interfaz: todo se dibuja a mano sobre egui.
+pub mod blend;
 pub mod canvas;
 pub mod convert;
 pub mod dialogs;

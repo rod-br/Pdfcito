@@ -313,6 +313,7 @@ fn run_export(app: &mut App, s: &ExportState, pages: Vec<usize>) {
         password: (s.lock && s.out == Out::Pdf).then(|| s.password.clone()),
         allow_print: s.print,
         allow_copy: s.copy,
+        layers: false,
     };
     match s.out {
         Out::Pdf => {
@@ -655,7 +656,7 @@ fn repeated(s: &RepeatState, text: &str, (w, h): (f32, f32), id: u64) -> Element
         let tw = docfonts::width(&docfonts::face(bold), s.size, text) + 10.0;
         ([(w - tw) / 2.0, (h - lh) / 2.0, tw, lh], -(h.atan2(w).to_degrees()))
     };
-    Element { id, rect, angle, opacity: s.opacity, kind: Kind::Text { text: text.into(), style } }
+    Element { angle, opacity: s.opacity, name: if s.number { "Números de página" } else { "Marca de agua" }.into(), ..Element::new(id, rect, Kind::Text { text: text.into(), style }) }
 }
 
 fn nup_ui(app: &mut App, ui: &mut Ui, cols: &mut usize, rows: &mut usize) -> Do {

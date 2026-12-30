@@ -5,6 +5,7 @@ pub mod flow;
 pub mod fonts;
 pub mod images;
 pub mod import;
+pub mod layers;
 pub mod model;
 pub mod render;
 pub mod sign;

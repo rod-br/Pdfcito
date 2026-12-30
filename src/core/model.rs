@@ -2,11 +2,13 @@
 //!
 //! Espacio base de una página: puntos PDF, origen arriba a la izquierda, `y` hacia abajo,
 //! con el `/Rotate` original ya aplicado. La rotación que elige la persona va aparte.
-use super::Res;
+use super::content::PageContent;
+use super::images::Tweaks;
+use super::{Res, layers};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub type Rgb = [u8; 3];
 
@@ -31,6 +33,9 @@ pub struct Source {
     parsed: OnceLock<Result<Arc<lopdf::Document>, String>>,
     #[serde(skip)]
     view: OnceLock<Result<Arc<hayro::hayro_syntax::Pdf>, String>>,
+    /// Últimas páginas interpretadas: las comparten la pantalla y la exportación.
+    #[serde(skip)]
+    read: Mutex<Vec<(usize, Arc<PageContent>)>>,
 }
 
 impl Source {
@@ -54,6 +59,26 @@ impl Source {
                     .map_err(|e| format!("No pude abrir «{}»: {e:?}", self.name))
             })
             .clone()
+    }
+    /// Textos, imágenes y trazos de una página.
+    pub fn content(&self, index: usize) -> Res<Arc<PageContent>> {
+        let held = || self.read.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut v = held();
+            if let Some(k) = v.iter().position(|p| p.0 == index) {
+                let p = v.remove(k);
+                v.push(p.clone());
+                return Ok(p.1);
+            }
+        }
+        let c = Arc::new(PageContent::load(&*self.doc()?, index)?);
+        let mut v = held();
+        v.retain(|p| p.0 != index);
+        if v.len() >= 32 {
+            v.remove(0);
+        }
+        v.push((index, c.clone()));
+        Ok(c)
     }
 }
 
@@ -100,6 +125,100 @@ impl Default for Xf {
     }
 }
 
+/// Cómo se mezcla una capa con lo que tiene debajo: los modos que define el PDF, con su mismo nombre.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Blend {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+impl Blend {
+    pub const ALL: [(Blend, &'static str); 16] = [
+        (Blend::Normal, "Normal"),
+        (Blend::Multiply, "Multiplicar"),
+        (Blend::Darken, "Oscurecer"),
+        (Blend::ColorBurn, "Subexponer color"),
+        (Blend::Screen, "Trama"),
+        (Blend::Lighten, "Aclarar"),
+        (Blend::ColorDodge, "Sobreexponer color"),
+        (Blend::Overlay, "Superponer"),
+        (Blend::SoftLight, "Luz suave"),
+        (Blend::HardLight, "Luz fuerte"),
+        (Blend::Difference, "Diferencia"),
+        (Blend::Exclusion, "Exclusión"),
+        (Blend::Hue, "Tono"),
+        (Blend::Saturation, "Saturación"),
+        (Blend::Color, "Color"),
+        (Blend::Luminosity, "Luminosidad"),
+    ];
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|b| b.0 == self).map_or("Normal", |b| b.1)
+    }
+}
+
+/// Capas de ajuste listas: nombre, modo, color y fuerza inicial.
+pub const ADJUSTS: [(&str, Blend, Rgb, f32); 8] = [
+    ("Blanco y negro", Blend::Saturation, [128; 3], 1.0),
+    ("Invertir", Blend::Difference, [255; 3], 1.0),
+    ("Teñir", Blend::Color, [42, 85, 229], 0.8),
+    ("Sepia", Blend::Color, [150, 104, 58], 0.75),
+    ("Reforzar tinta", Blend::ColorBurn, [150; 3], 0.6),
+    ("Blanquear papel", Blend::ColorDodge, [64; 3], 1.0),
+    ("Oscurecer", Blend::Multiply, [120; 3], 0.6),
+    ("Aclarar", Blend::Screen, [120; 3], 0.6),
+];
+
+/// El contenido original de la hoja, visto como una capa más.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Base {
+    pub hidden: bool,
+    pub locked: bool,
+    pub opacity: f32,
+    pub blend: Blend,
+}
+impl Default for Base {
+    fn default() -> Self {
+        Self { hidden: false, locked: false, opacity: 1.0, blend: Blend::Normal }
+    }
+}
+
+/// Carpeta de capas. Sus miembros van siempre juntos en la pila.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Group {
+    pub id: u64,
+    pub name: String,
+    pub open: bool,
+    pub hidden: bool,
+    pub locked: bool,
+}
+
+/// Capa que ya venía en el PDF (contenido opcional). `id` en cero es sólo un título.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Native {
+    pub src: u32,
+    pub id: (u32, u16),
+    pub name: String,
+    pub on: bool,
+    /// Cómo la muestra el archivo original.
+    pub initial: bool,
+    pub depth: u8,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Page {
     pub id: u64,
@@ -109,8 +228,13 @@ pub struct Page {
     pub turns: i32,
     pub xf: Xf,
     pub bg: Option<Rgb>,
+    /// De abajo hacia arriba. Primero las que van debajo del contenido original.
     pub elements: Vec<Element>,
     pub edits: Vec<ObjEdit>,
+    #[serde(default)]
+    pub base: Base,
+    #[serde(default)]
+    pub groups: Vec<Group>,
 }
 
 impl Page {
@@ -156,6 +280,53 @@ impl Page {
     pub fn has_redaction(&self) -> bool {
         self.elements.iter().any(|e| matches!(e.kind, Kind::Redact))
     }
+    pub fn group(&self, id: u64) -> Option<&Group> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+    /// La censura se ve siempre: ocultarla dejaría a la vista lo que tapa.
+    pub fn shown(&self, e: &Element) -> bool {
+        e.kind == Kind::Redact || !(e.hidden || self.group(e.group).is_some_and(|g| g.hidden))
+    }
+    pub fn fixed(&self, e: &Element) -> bool {
+        e.locked || self.group(e.group).is_some_and(|g| g.locked)
+    }
+    /// Cuántas capas van debajo del contenido original.
+    pub fn below(&self) -> usize {
+        self.elements.iter().take_while(|e| e.under).count()
+    }
+    /// Ordena la pila: abajo las de abajo, cada grupo junto, y sin grupos vacíos.
+    pub fn tidy(&mut self) {
+        for e in &mut self.elements {
+            // Debajo del contenido no taparía nada.
+            e.under &= e.kind != Kind::Redact;
+        }
+        let mut out: Vec<Element> = Vec::with_capacity(self.elements.len());
+        for under in [true, false] {
+            for e in self.elements.iter().filter(|e| e.under == under) {
+                let at = (e.group != 0).then(|| out.iter().rposition(|o| o.group == e.group)).flatten();
+                match at {
+                    Some(k) => {
+                        let under = out[k].under;
+                        out.insert(k + 1, Element { under, ..e.clone() });
+                    }
+                    None => out.push(e.clone()),
+                }
+            }
+        }
+        self.elements = out;
+        let used: Vec<u64> = self.elements.iter().map(|e| e.group).collect();
+        self.groups.retain(|g| used.contains(&g.id));
+        let ids: Vec<u64> = self.groups.iter().map(|g| g.id).collect();
+        for e in self.elements.iter_mut().filter(|e| !ids.contains(&e.group)) {
+            e.group = 0;
+        }
+    }
+    /// ¿Hace falta pintar el papel para que los modos de fusión den igual en cualquier lector?
+    pub fn needs_paper(&self) -> bool {
+        self.base.blend != Blend::Normal
+            || self.elements.iter().any(|e| self.shown(e) && e.mode() != Blend::Normal)
+            || self.edits.iter().any(|e| e.blend != Blend::Normal && !e.gone())
+    }
 }
 
 /// Cambio sobre un objeto que ya estaba en el PDF (texto, imagen o trazo).
@@ -167,13 +338,39 @@ pub struct ObjEdit {
     pub s: (f32, f32),
     pub color: Option<Rgb>,
     pub text: Option<String>,
+    /// Grados horarios alrededor de su centro.
+    #[serde(default)]
+    pub angle: f32,
+    #[serde(default = "one")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub blend: Blend,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub name: String,
+}
+fn one() -> f32 {
+    1.0
 }
 impl ObjEdit {
     pub fn new(obj: usize) -> Self {
-        Self { obj, delete: false, d: (0.0, 0.0), s: (1.0, 1.0), color: None, text: None }
+        Self {
+            obj, delete: false, d: (0.0, 0.0), s: (1.0, 1.0), color: None, text: None, angle: 0.0, opacity: 1.0,
+            blend: Blend::Normal, hidden: false, locked: false, name: String::new(),
+        }
     }
+    /// No cambia el dibujo. El nombre y el candado son cosa de la interfaz.
     pub fn is_noop(&self) -> bool {
-        *self == Self::new(self.obj)
+        !self.gone() && !self.moved() && self.color.is_none() && self.text.is_none() && self.opacity >= 0.999 && self.blend == Blend::Normal
+    }
+    pub fn moved(&self) -> bool {
+        self.d != (0.0, 0.0) || self.s != (1.0, 1.0) || self.angle != 0.0
+    }
+    pub fn gone(&self) -> bool {
+        self.delete || self.hidden
     }
     /// Rectángulo final de un objeto cuyo rectángulo original es `r`.
     pub fn apply(&self, r: [f32; 4]) -> [f32; 4] {
@@ -181,6 +378,22 @@ impl ObjEdit {
     }
 }
 
+/// Sombra proyectada, en puntos.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub struct Shadow {
+    pub dx: f32,
+    pub dy: f32,
+    pub blur: f32,
+    pub color: Rgb,
+    pub alpha: f32,
+}
+impl Default for Shadow {
+    fn default() -> Self {
+        Self { dx: 0.0, dy: 6.0, blur: 9.0, color: [14, 20, 40], alpha: 0.35 }
+    }
+}
+
+/// Una capa agregada sobre (o debajo de) la hoja original.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Element {
     pub id: u64,
@@ -189,6 +402,33 @@ pub struct Element {
     pub angle: f32,
     pub opacity: f32,
     pub kind: Kind,
+    /// Vacío: se nombra sola según lo que es.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub locked: bool,
+    /// `None` es el modo propio de su tipo: el resaltador multiplica.
+    #[serde(default)]
+    pub blend: Option<Blend>,
+    /// Va debajo del contenido original.
+    #[serde(default)]
+    pub under: bool,
+    /// Carpeta a la que pertenece; 0 si está suelta.
+    #[serde(default)]
+    pub group: u64,
+    #[serde(default)]
+    pub shadow: Option<Shadow>,
+    /// Radio de las esquinas, en rectángulos e imágenes.
+    #[serde(default)]
+    pub round: f32,
+    /// Marco de una imagen.
+    #[serde(default)]
+    pub border: Option<(Rgb, f32)>,
+    /// Retoques de una imagen. El archivo original no se toca.
+    #[serde(default)]
+    pub adjust: Option<Tweaks>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -242,9 +482,42 @@ pub enum Kind {
     Highlight { color: Rgb },
     /// Tapa y elimina de verdad lo que hay debajo al exportar.
     Redact,
+    /// Un objeto del PDF original convertido en capa: se puede mover en la pila, girar o repetir.
+    Object { src: u32, index: usize, edit: Box<ObjEdit> },
+    /// Cubre la hoja entera y, según su modo de fusión, cambia cómo se ve lo de abajo.
+    Adjust { color: Rgb },
 }
 
 impl Element {
+    pub fn new(id: u64, rect: [f32; 4], kind: Kind) -> Self {
+        Self {
+            id, rect, kind, angle: 0.0, opacity: 1.0, name: String::new(), hidden: false, locked: false, blend: None, under: false,
+            group: 0, shadow: None, round: 0.0, border: None, adjust: None,
+        }
+    }
+    pub fn mode(&self) -> Blend {
+        self.blend.unwrap_or(if matches!(self.kind, Kind::Highlight { .. }) { Blend::Multiply } else { Blend::Normal })
+    }
+    /// Cuánto puede salirse el dibujo de su rectángulo.
+    pub fn bleed(&self) -> f32 {
+        match &self.kind {
+            Kind::Text { style, .. } => style.size * 0.8,
+            Kind::Shape { width, .. } | Kind::Ink { width, .. } => width * 2.5 + 6.0,
+            Kind::Object { .. } => self.rect[3].min(self.rect[2]).min(40.0) * 0.5 + 2.0,
+            _ => self.border.map_or(0.0, |b| b.1) + 1.0,
+        }
+    }
+    /// Nombre para mostrar en la lista de capas.
+    pub fn title(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        match &self.kind {
+            Kind::Text { text, .. } => short(text).unwrap_or_else(|| "Texto".into()),
+            Kind::Object { edit, .. } if edit.text.is_some() => edit.text.as_deref().and_then(short).unwrap_or_else(|| "Objeto".into()),
+            _ => self.label().into(),
+        }
+    }
     pub fn center(&self) -> (f32, f32) {
         (self.rect[0] + self.rect[2] / 2.0, self.rect[1] + self.rect[3] / 2.0)
     }
@@ -263,8 +536,17 @@ impl Element {
             Kind::Ink { .. } => "Trazo",
             Kind::Highlight { .. } => "Resaltado",
             Kind::Redact => "Censura",
+            Kind::Object { .. } => "Objeto del PDF",
+            Kind::Adjust { .. } => "Ajuste",
         }
     }
+}
+
+/// Primer renglón con algo escrito, recortado para una lista.
+pub fn short(text: &str) -> Option<String> {
+    let l = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let cut: String = l.chars().take(42).collect();
+    Some(if cut.len() < l.len() { format!("{}…", cut.trim_end()) } else { cut })
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
@@ -283,6 +565,9 @@ pub struct Doc {
     pub assets: BTreeMap<u32, Arc<Asset>>,
     pub pages: Vec<Page>,
     pub next: u64,
+    /// Capas propias de los PDF abiertos.
+    #[serde(default)]
+    pub native: Vec<Native>,
 }
 
 impl Doc {
@@ -316,6 +601,8 @@ impl Doc {
             bg: None,
             elements: vec![],
             edits: vec![],
+            base: Base::default(),
+            groups: vec![],
         }
     }
     /// Página nueva para una imagen, con la hoja del tamaño de la foto (máximo A4 aprox.).
@@ -328,11 +615,12 @@ impl Doc {
     pub fn add_pdf(&mut self, src: Source, at: usize) -> Res<usize> {
         let view = src.view()?;
         let sizes: Vec<_> = view.pages().iter().map(|p| p.render_dimensions()).collect();
-        src.doc()?;
+        let parsed = src.doc()?;
         if sizes.is_empty() {
             return Err(format!("«{}» no tiene páginas", src.name));
         }
         let id = self.add_source(src);
+        self.native.extend(layers::read(&parsed, id));
         let pages: Vec<_> = sizes
             .iter()
             .enumerate()
@@ -347,10 +635,18 @@ impl Doc {
         let mut p = self.pages[i].clone();
         p.id = self.id();
         for e in &mut p.elements {
-            self.next += 1;
-            e.id = self.next;
+            e.id = self.id();
+        }
+        for g in &mut p.groups {
+            let id = self.id();
+            p.elements.iter_mut().filter(|e| e.group == g.id).for_each(|e| e.group = id);
+            g.id = id;
         }
         self.pages.insert(i + 1, p);
+    }
+    /// ¿Alguna capa propia de este PDF está distinta de como venía?
+    pub fn native_changed(&self, src: u32) -> bool {
+        self.native.iter().any(|n| n.src == src && n.on != n.initial)
     }
     /// Descarta fuentes e imágenes que ya nadie usa. Sólo para lo que se guarda en disco.
     pub fn pruned(&self) -> Doc {
@@ -363,13 +659,16 @@ impl Doc {
                 PageKind::Blank => {}
             }
             for e in &p.elements {
-                if let Kind::Image { asset } = e.kind {
-                    ast.push(asset);
+                match e.kind {
+                    Kind::Image { asset } => ast.push(asset),
+                    Kind::Object { src: s, .. } => src.push(s),
+                    _ => {}
                 }
             }
         }
         d.sources.retain(|k, _| src.contains(k));
         d.assets.retain(|k, _| ast.contains(k));
+        d.native.retain(|n| src.contains(&n.src));
         d
     }
 }

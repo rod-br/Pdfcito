@@ -555,6 +555,7 @@ impl Canvas {
         };
         let fill = |col: Color32| Shape::convex_polygon(tf.quad(e.rect, e.angle).to_vec(), col, Stroke::NONE);
         match &e.kind {
+            Kind::Object { .. } | Kind::Adjust { .. } => {}
             Kind::Image { asset } => match self.assets.get(asset) {
                 Some(Some(t)) => {
                     painter.add(mesh(&tf.quad(e.rect, e.angle), t, Color32::WHITE.gamma_multiply(op)));
@@ -681,7 +682,7 @@ impl Canvas {
         if let (Tool::Stamp, Some((kind, size)), Some(m)) = (self.tool, &self.stamp, pointer.filter(|m| self.rect.contains(*m))) {
             if let Some(i) = visible.iter().find(|i| doc.pages.get(**i).is_some_and(|p| over(p, &tfs[**i], m))) {
                 let tf = Tf { c: m, size: (size.x, size.y), k: tfs[*i].k, ang: 0.0 };
-                let e = Element { id: 0, rect: [0.0, 0.0, size.x, size.y], angle: 0.0, opacity: 0.75, kind: kind.clone() };
+                let e = Element { opacity: 0.75, ..Element::new(0, [0.0, 0.0, size.x, size.y], kind.clone()) };
                 self.paint_element_plain(paint, tf, &e);
                 paint.add(Shape::closed_line(tf.quad(e.rect, 0.0).to_vec(), Stroke::new(1.3, c.blue)));
             }
@@ -739,7 +740,7 @@ impl Canvas {
             angle = d.y.atan2(d.x).to_degrees();
             flip = false;
         }
-        Element { id, rect, angle, opacity: 1.0, kind: Kind::Shape { shape: s, stroke: Some(self.style.color), width: self.style.width, fill: self.style.fill, flip } }
+        Element { angle, ..Element::new(id, rect, Kind::Shape { shape: s, stroke: Some(self.style.color), width: self.style.width, fill: self.style.fill, flip }) }
     }
 
     fn interact(&mut self, ui: &Ui, resp: &egui::Response, doc: &mut Doc, tfs: &[Tf], visible: &[usize]) -> bool {
@@ -859,7 +860,7 @@ impl Canvas {
                     // Con la hoja girada, el texto nace derecho para quien mira.
                     let angle = -(doc.pages[i].turns.rem_euclid(4) as f32) * 90.0;
                     let c = b + turn(vec2(w / 2.0, 0.0), angle.to_radians());
-                    doc.pages[i].elements.push(Element { id, rect: [c.x - w / 2.0, c.y - h / 2.0, w, h], angle, opacity: 1.0, kind: Kind::Text { text: String::new(), style } });
+                    doc.pages[i].elements.push(Element { angle, ..Element::new(id, [c.x - w / 2.0, c.y - h / 2.0, w, h], Kind::Text { text: String::new(), style }) });
                     self.sel = Some((doc.pages[i].id, Sel::El(id)));
                     self.typing = Some(Typing::El { page: doc.pages[i].id, id });
                     self.typing_focus = true;
@@ -871,7 +872,7 @@ impl Canvas {
                         let b = tfs[i].back(m);
                         let id = doc.id();
                         let angle = -(doc.pages[i].turns.rem_euclid(4) as f32) * 90.0;
-                        doc.pages[i].elements.push(Element { id, rect: [b.x - size.x / 2.0, b.y - size.y / 2.0, size.x, size.y], angle, opacity: 1.0, kind });
+                        doc.pages[i].elements.push(Element { angle, ..Element::new(id, [b.x - size.x / 2.0, b.y - size.y / 2.0, size.x, size.y], kind) });
                         self.sel = Some((doc.pages[i].id, Sel::El(id)));
                         changed = true;
                     }
@@ -1023,7 +1024,7 @@ impl Canvas {
             return false;
         }
         let id = doc.id();
-        let el = |id, kind, rect| Element { id, rect, angle: 0.0, opacity: 1.0, kind };
+        let el = |id, kind, rect| Element::new(id, rect, kind);
         match self.tool {
             Tool::Pen => {
                 if let Some((strokes, rect)) = normalize(&[pts]) {
@@ -1243,7 +1244,7 @@ impl Canvas {
         let id = doc.id();
         let p = &mut doc.pages[i];
         p.edit_mut(obj).delete = true;
-        p.elements.push(Element { id, rect, angle: *angle, opacity: 1.0, kind: Kind::Text { text, style } });
+        p.elements.push(Element { angle: *angle, ..Element::new(id, rect, Kind::Text { text, style }) });
         self.sel = Some((p.id, Sel::El(id)));
     }
 }
