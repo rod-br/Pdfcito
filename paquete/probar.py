@@ -11,6 +11,8 @@ capturas.mkdir(parents=True, exist_ok=True)
 obra = pathlib.Path(tempfile.mkdtemp(prefix="pdfcito-"))
 salida = obra / "Año nuevo"; salida.mkdir()
 os.environ |= {"PDFCITO_DATA": str(obra / "datos"), "PDFCITO_GUARDAR_EN": str(salida)}
+dicho = capturas / "dicho.txt"
+sys.stdout.reconfigure(encoding="utf-8")
 
 
 def cuento(t): print(f"::notice::{t}", flush=True)
@@ -20,7 +22,10 @@ def foto(nombre):
     f.save(capturas / f"{nombre}.png"); return f
 def fallar(t):
     foto("falla")
-    print(f"::error::{t}. Ventanas a la vista: {[(v[1], v[2]) for v in ventanas()]}", flush=True)
+    texto = dicho.read_text(encoding="utf-8", errors="replace") if dicho.exists() else ""
+    t = f"{t}. Ventanas a la vista: {[(v[1], v[2]) for v in ventanas()]}. El programa dijo: {texto or 'nada'}. {caidas()}"
+    # Un aviso ocupa un solo renglón, y así se escriben los saltos.
+    print("::error::" + t.strip()[-6000:].replace("%", "%25").replace("\r", "").replace("\n", "%0A"), flush=True)
     sys.exit(1)
 def roto(tipo, e, donde):
     traceback.print_exception(tipo, e, donde)
@@ -59,6 +64,9 @@ if WINDOWS:
         # Windows solo deja pasar al frente a quien recibió la última tecla.
         u.keybd_event(0x12, 0, 0, 0); u.SetForegroundWindow(tipos.HWND(h)); u.keybd_event(0x12, 0, 2, 0)
     def cerrar(h): u.PostMessageW(tipos.HWND(h), 0x10, 0, 0)
+    def caidas():
+        de = " or ".join(f"@Name='{n}'" for n in ("Application Error", "Application Hang", "SideBySide"))
+        return subprocess.run(["wevtutil", "qe", "Application", "/c:2", "/rd:true", "/f:text", f"/q:*[System[Provider[{de}]]]"], capture_output=True, text=True, errors="replace").stdout
     def instalar(): subprocess.run([descargas / "Pdfcito-Windows-instalador.exe", "/S"], check=True)
     def desinstalar():
         subprocess.run([PROGRAMA.with_name("desinstalar.exe"), "/S"], check=True)
@@ -74,6 +82,7 @@ else:
     def teclas(*k): orden("xdotool", "key", "+".join(k).replace("enter", "Return"))
     def al_frente(h): orden("xdotool", "windowactivate", "--sync", h)
     def cerrar(h): orden("wmctrl", "-i", "-c", h)
+    def caidas(): return ""
     def instalar(): subprocess.run(["sudo", "apt-get", "install", "-y", descargas / "Pdfcito-Linux.deb"], check=True)
     def desinstalar():
         subprocess.run(["sudo", "apt-get", "remove", "-y", "pdfcito"], check=True)
@@ -82,12 +91,18 @@ else:
         # Como un administrador de archivos: por el tipo anotado al instalar.
         tipo = orden("gio", "info", "-a", "standard::content-type", str(p))
         if "application/x-pdfcito" not in tipo: fallar(f"El proyecto figura como {tipo}")
-        subprocess.Popen(["gio", "open", p])
+        with open(dicho, "wb") as f:
+            if subprocess.Popen(["gio", "open", p], stdout=f, stderr=f).wait(60): fallar("Nadie abre los .pdfcito con doble clic")
 
 
+def abrir(*que):
+    with open(dicho, "wb") as f: return subprocess.Popen([PROGRAMA, *que], stdout=f, stderr=f)
 def ventana(nombre): return next((h for h, t, _ in ventanas() if t.startswith(nombre) and "Pdfcito" in t), None)
-def abierto(nombre):
-    h = esperar(f"que se abra «{nombre}»", lambda: ventana(nombre))
+def abierto(nombre, proceso=None):
+    def lista():
+        if proceso and proceso.poll() is not None: fallar(f"Se cerró solo al abrir «{nombre}», con código {proceso.returncode & 0xFFFFFFFF:#x}")
+        return ventana(nombre)
+    h = esperar(f"que se abra «{nombre}»", lista)
     time.sleep(3); al_frente(h); time.sleep(1)
     return h
 def mirar(nombre):
@@ -108,7 +123,7 @@ cuento(f"Instalado: {PROGRAMA.stat().st_size / 1e6:.0f} MB")
 
 if WINDOWS and (mesa := os.environ.get("MESA")):
     # Estas máquinas no tienen placa de video. Primero, que lo explique en vez de no hacer nada…
-    p = subprocess.Popen([PROGRAMA])
+    p = abrir()
     h = esperar("el aviso de que falta OpenGL", lambda: next((h for h, t, c in ventanas() if c == "#32770" and t == "Pdfcito"), None))
     aviso = ctypes.create_unicode_buffer(900); u.GetDlgItemTextW(tipos.HWND(h), 0xFFFF, aviso, 900)
     foto("sin-opengl"); cuento("Sin OpenGL avisa: " + aviso.value.replace("\n", " "))
@@ -121,8 +136,8 @@ if WINDOWS and (mesa := os.environ.get("MESA")):
 
 carta = obra / "Carta al ñandú.md"
 carta.write_text("# Carta al ñandú\n\n¿Cómo va? Esto se escribió en **negrita** y en *cursiva*.\n\n- Uno\n- Dos\n\n| Fruta | Precio |\n|---|---|\n| Pera | 10 |\n| Limón | 20 |\n", encoding="utf-8")
-p = subprocess.Popen([PROGRAMA, carta])
-h = abierto("Carta"); mirar("documento")
+p = abrir(carta)
+h = abierto("Carta", p); mirar("documento")
 teclas("ctrl", "s")
 proyecto = esperar("que se guarde el proyecto", lambda: next(salida.glob("*.pdfcito"), None))
 time.sleep(1.5); teclas("ctrl", "e"); time.sleep(1.5); foto("exportar"); teclas("enter")
@@ -133,8 +148,8 @@ time.sleep(6); foto("listo"); irse(h, p)
 
 doble_clic(proyecto)
 h = abierto("Carta"); mirar("doble-clic"); irse(h)
-p = subprocess.Popen([PROGRAMA, pdf])
-h = abierto("Carta"); mirar("pdf"); irse(h, p)
+p = abrir(pdf)
+h = abierto("Carta", p); mirar("pdf"); irse(h, p)
 
 if WINDOWS:
     for dll in ("opengl32.dll", "libgallium_wgl.dll"): PROGRAMA.with_name(dll).unlink(missing_ok=True)

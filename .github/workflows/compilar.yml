@@ -71,7 +71,7 @@ jobs:
       - name: Instalar, usar y desinstalar en Linux
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y xvfb dbus openbox xdotool wmctrl shared-mime-info libglib2.0-bin
+          sudo apt-get update && sudo apt-get install -y xvfb dbus openbox xdotool wmctrl libglib2.0-bin
           xvfb-run -s '-noreset -screen 0 1280x800x24' dbus-run-session -- sh -c 'openbox & sleep 1; python paquete/probar.py descargas capturas'
       - uses: actions/upload-artifact@v4
         if: always()

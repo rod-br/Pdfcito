@@ -47,7 +47,7 @@ Architecture: amd64
 Maintainer: rod-br <rod-br@users.noreply.github.com>
 Installed-Size: $(du -ks "$deb/usr" | cut -f1)
 Depends: libc6 (>= 2.35), libgcc-s1, libegl1, libgl1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libdbus-1-3
-Recommends: libgl1-mesa-dri, xdg-desktop-portal | zenity, xdg-utils
+Recommends: libgl1-mesa-dri, xdg-desktop-portal | zenity, xdg-utils, desktop-file-utils, shared-mime-info
 Section: graphics
 Priority: optional
 Homepage: https://github.com/rod-br/Pdfcito
