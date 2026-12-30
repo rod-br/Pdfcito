@@ -135,6 +135,8 @@ pub struct Obj {
     pub layer: Option<ObjectId>,
     /// Falso si queda fuera de la hoja o de su recorte.
     pub seen: bool,
+    /// Dónde empieza cada letra a lo largo del renglón y, al final, dónde termina la última.
+    xs: Vec<f32>,
     ops: Vec<usize>,
     /// Estado gráfico con el que se dibuja.
     at: u32,
@@ -147,6 +149,43 @@ impl Obj {
     /// Lugar en la pila: a mayor número, más arriba.
     pub fn z(&self) -> usize {
         self.ops.first().copied().unwrap_or(0)
+    }
+    /// Si `o` sigue en el mismo renglón, cuánto aire los separa y el tamaño de la letra.
+    pub fn leads(&self, o: &Obj) -> Option<(f32, f32)> {
+        let (ObjKind::Text { size, angle: a, .. }, ObjKind::Text { angle: b, .. }) = (&self.kind, &o.kind) else { return None };
+        let gap = o.rect[0] - self.rect[0] - self.rect[2];
+        let level = (self.rect[1] + self.ascent - o.rect[1] - o.ascent).abs() < size * 0.12;
+        (a.abs().max(b.abs()) < 0.5 && level && gap > -0.3 * size).then_some((gap, *size))
+    }
+    pub fn ruler(&self) -> Ruler {
+        Ruler::new(&self.xs, if let ObjKind::Text { angle, .. } = self.kind { angle } else { 0.0 })
+    }
+}
+
+/// Dónde cae cada letra de un renglón, esté derecho o torcido.
+#[derive(Clone, Debug, Default)]
+pub struct Ruler {
+    /// De 0 a 65535 a lo largo del renglón; al final, dónde termina la última.
+    ticks: Box<[u16]>,
+    angle: f32,
+    long: f32,
+}
+impl Ruler {
+    fn new(xs: &[f32], angle: f32) -> Self {
+        let (Some(a), Some(b)) = (xs.first(), xs.last()) else { return Self::default() };
+        let long = b - a;
+        Self { ticks: xs.iter().map(|x| ((x - a) / long.max(0.01) * 65535.0) as u16).collect(), angle, long }
+    }
+    /// Caja y giro de las letras `from..to`. `was` es la caja que tenía el renglón al medirlo y `r` la que tiene ahora.
+    pub fn span(&self, was: [f32; 4], r: [f32; 4], from: usize, to: usize) -> ([f32; 4], f32) {
+        if self.long <= 0.0 { return (r, 0.0) }
+        let (s, c) = self.angle.to_radians().sin_cos();
+        let long = self.long * if was[2] > was[3] { r[2] / was[2] } else { r[3] / was[3].max(0.01) };
+        let high = if s.abs() > c.abs() { (r[2] - long * c.abs()) / s.abs() } else { (r[3] - long * s.abs()) / c.abs() };
+        let at = |i: usize| self.ticks.get(i).map_or(1.0, |t| *t as f32 / 65535.0);
+        let (a, b) = (at(from), at(to));
+        let (w, mid) = ((b - a) * long, ((a + b) / 2.0 - 0.5) * long);
+        ([r[0] + r[2] / 2.0 + mid * c - w / 2.0, r[1] + r[3] / 2.0 + mid * s - high / 2.0, w, high], self.angle)
     }
 }
 
@@ -194,6 +233,8 @@ pub struct PageContent {
     ops: Vec<Operation>,
     pub resources: Dictionary,
     pub objects: Vec<Obj>,
+    /// Letra que no se ve, como la que deja el reconocimiento de texto sobre un escaneo.
+    pub unseen: Vec<Obj>,
     pub geom: Geom,
     shows: HashMap<usize, Show>,
     ctms: HashMap<usize, Mat>,
@@ -316,21 +357,26 @@ impl Font {
         self.widths.get(&c).copied().unwrap_or(self.dw)
     }
     /// Avance de un renglón con el estado `st`, y lo que dice.
-    fn read(&self, parts: &[Object], [fs, tc, tw, tz, ..]: [f64; 6]) -> (f64, String) {
-        let (mut tx, mut text) = (0.0, String::new());
+    fn read(&self, parts: &[Object], [fs, tc, tw, tz, ..]: [f64; 6]) -> (f64, String, Vec<f64>) {
+        let (mut tx, mut text, mut xs) = (0.0, String::new(), vec![]);
         for p in parts {
             if let Ok(v) = p.as_float_f64() {
+                if v < -180.0 && !text.is_empty() && !text.ends_with(' ') { text.push(' '); xs.push(tx) }
                 tx -= v / 1000.0 * fs * tz;
-                if v < -180.0 && !text.is_empty() && !text.ends_with(' ') { text.push(' ') }
             } else if let Ok(s) = p.as_str() {
                 for c in self.codes(s) {
                     let space = if c == 32 && !self.two { tw } else { 0.0 };
-                    tx += (self.width(c) / 1000.0 * fs + tc + space) * tz;
-                    if let Some(u) = self.uni.get(&c) { text.push_str(u) }
+                    let w = (self.width(c) / 1000.0 * fs + tc + space) * tz;
+                    if let Some(u) = self.uni.get(&c) {
+                        let n = u.chars().count();
+                        xs.extend((0..n).map(|k| tx + w * k as f64 / n as f64));
+                        text.push_str(u);
+                    }
+                    tx += w;
                 }
             }
         }
-        (tx, text)
+        (tx, text, xs)
     }
 }
 
@@ -524,6 +570,7 @@ impl PageContent {
             ops,
             resources,
             objects: vec![],
+            unseen: vec![],
             geom,
             shows: HashMap::new(),
             ctms: HashMap::new(),
@@ -730,7 +777,7 @@ impl PageContent {
                         None => continue,
                     };
                     let st = [gs.fs, gs.tc, gs.tw, gs.tz, gs.tr, gs.ts];
-                    let (tx, text) = font.read(parts, st);
+                    let (tx, text, xs) = font.read(parts, st);
                     self.shows.insert(i, Show {
                         tm, ctm: gs.ctm, font: gs.font.clone(), st, adv: tx,
                         fill: gs.fill_ops.clone(), stroke: gs.stroke_ops.clone(), at: gs.at,
@@ -742,13 +789,23 @@ impl PageContent {
                     let size = m.0[2].hypot(m.0[3]) * gs.fs.abs();
                     let len = m.0[0].hypot(m.0[1]).max(1e-9);
                     let dir = (m.0[0] / len, m.0[1] / len);
+                    let angle = dir.1.atan2(dir.0).to_degrees() as f32;
+                    let along = |p: (f64, f64)| (p.0 * dir.0 + p.1 * dir.1) as f32;
+                    let mut xs: Vec<f32> = xs.into_iter().chain([tx]).map(|x| along(m.at(x, gs.ts))).collect();
                     tm = Mat::translate(tx, 0.0).then(tm);
                     // Texto invisible (capa OCR) o vacío: no se ofrece para editar.
                     if gs.tr == 3.0 || size < 0.5 || (text.trim().is_empty() && !font.uni.is_empty()) {
+                        if gs.tr == 3.0 && size >= 0.5 && !text.trim().is_empty() {
+                            let kind = ObjKind::Text { text, font: font.name.clone(), size: size as f32, angle };
+                            let b = bounds(&pts, 0.0);
+                            self.unseen.push(Obj { rect: b, ascent: (font.asc * size) as f32, xs, ..made(kind, b, [0; 3], vec![i], &gs, layer, page) });
+                            continue;
+                        }
                         if let Some(r) = run.as_mut().filter(|r| self.kin(&r.font, &gs.font) && !text.is_empty()) {
                             let d = (o0.0 - r.end.0, o0.1 - r.end.1);
                             if gs.tr != 3.0 && (d.0 * dir.1 - d.1 * dir.0).abs() < size * 0.2 && (d.0 * dir.0 + d.1 * dir.1).abs() < size && !r.obj_text().ends_with(' ') {
                                 r.obj_text().push(' ');
+                                r.obj.xs.push(along(o1));
                                 r.obj.ops.push(i);
                                 r.end = o1;
                             }
@@ -764,10 +821,10 @@ impl PageContent {
                         let same = self.kin(&r.font, &gs.font) && r.obj.color == color && r.obj.layer == layer && (r.size - size).abs() < 0.05
                             && (r.dir.0 - dir.0).abs() + (r.dir.1 - dir.1).abs() < 0.01;
                         if same && across < size * 0.1 && (-0.4 * size..0.9 * size).contains(&along) {
-                            if along > size * 0.16 && !r.obj_text().ends_with(' ') && !text.starts_with(' ') {
-                                r.obj_text().push(' ');
-                            }
+                            // El espacio que falta ocupa el hueco: empieza donde terminaba el anterior.
+                            if along > size * 0.16 && !r.obj_text().ends_with(' ') && !text.starts_with(' ') { r.obj_text().push(' ') } else { r.obj.xs.pop(); }
                             r.obj_text().push_str(&text);
+                            r.obj.xs.append(&mut xs);
                             r.obj.ops.push(i);
                             r.obj.rect = union(r.obj.rect, b);
                             r.end = o1;
@@ -775,9 +832,8 @@ impl PageContent {
                         }
                         self.objects.extend(run.take().map(|r| r.obj));
                     }
-                    let angle = dir.1.atan2(dir.0).to_degrees() as f32;
                     let kind = ObjKind::Text { text, font: font.name.clone(), size: size as f32, angle };
-                    let obj = Obj { rect: b, ascent: (font.asc * size) as f32, ..made(kind, b, color, vec![i], &gs, layer, page) };
+                    let obj = Obj { rect: b, ascent: (font.asc * size) as f32, xs, ..made(kind, b, color, vec![i], &gs, layer, page) };
                     run = Some(Run { obj, font: gs.font.clone(), dir, end: o1, size });
                 }
                 _ => {}
@@ -915,7 +971,10 @@ impl PageContent {
     /// De qué lado se apoya un renglón: 0 la izquierda, 0,5 el centro y 1 la derecha. Lo dicen los que comparten su borde.
     pub fn side(&self, obj: usize) -> f32 {
         let Some(Obj { kind: ObjKind::Text { angle, size, .. }, rect, .. }) = self.objects.get(obj) else { return 0.0 };
-        if angle.abs() > 0.5 { return 0.0 }
+        // Con algo pegado antes o después en la misma línea, crece hacia adelante.
+        let me = &self.objects[obj];
+        let joined = |o: &Obj| [(o, me), (me, o)].iter().any(|(a, b)| a.rect[0] < b.rect[0] && a.leads(b).is_some_and(|(gap, size)| gap < size * 0.5));
+        if angle.abs() > 0.5 || self.objects.iter().enumerate().any(|(i, o)| i != obj && joined(o)) { return 0.0 }
         let at = |r: &[f32; 4], a: f32| r[0] + r[2] * a;
         let others = self.objects.iter().enumerate().filter(|(i, o)| *i != obj && matches!(o.kind, ObjKind::Text { .. })).map(|(_, o)| o.rect);
         let [x0, y0, x1, y1] = self.geom.bbox;
@@ -923,6 +982,37 @@ impl PageContent {
         let votes = |a: f32| others.clone().chain((a == 0.5).then_some(page)).filter(|r| (at(r, a) - at(rect, a)).abs() < (size * 0.06).clamp(0.3, 1.2)).count();
         // Ante la duda, la izquierda: un párrafo justificado coincide en todo.
         [0.5, 1.0].into_iter().fold((0.0, votes(0.0)), |best, a| { let n = votes(a); if n > best.1 { (a, n) } else { best } }).0
+    }
+
+    /// Lo que sigue pegado en la misma línea: si este renglón cambia de largo, hay que correrlo.
+    pub fn tail(&self, obj: usize) -> Vec<usize> {
+        let (mut out, mut at) = (vec![], obj);
+        while let Some(from) = self.objects.get(at) {
+            let next = self.objects.iter().enumerate().filter(|(i, o)| *i != at && o.rect[0] > from.rect[0])
+                .filter_map(|(i, o)| from.leads(o).filter(|(gap, size)| *gap < size * 0.5).map(|g| (i, g.0))).min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((i, _)) = next else { break };
+            out.push(i);
+            at = i;
+        }
+        out
+    }
+    /// Dónde cae cada letra de un renglón, contando el texto nuevo si lo tiene.
+    pub fn ruler(&self, e: &ObjEdit) -> Ruler {
+        let Some(o) = self.objects.get(e.obj) else { return Ruler::default() };
+        let new = || {
+            let s = self.shows.get(o.ops.first()?)?;
+            let m = s.tm.then(s.ctm).then(self.geom.to_base);
+            let k = m.0[0].hypot(m.0[1]);
+            let (mut x, mut out) = (0.0, vec![]);
+            for (key, v) in self.encode(&s.font, e.text.as_ref()?)? {
+                let (w, _, xs) = self.fonts.get(&key)?.read(&v, s.st);
+                out.extend(xs.into_iter().map(|a| ((x + a) * k) as f32));
+                x += w;
+            }
+            out.push((x * k) as f32);
+            Some(Ruler::new(&out, o.ruler().angle))
+        };
+        new().unwrap_or_else(|| o.ruler())
     }
 
     /// El mismo renglón con otro texto. El lado donde se apoya queda en su lugar, aunque esté girado.
@@ -1203,7 +1293,7 @@ fn made(kind: ObjKind, full: [f32; 4], color: Rgb, ops: Vec<usize>, gs: &Gs, lay
     let seen = r[2] >= 0.0 && r[3] >= 0.0 && on[2] >= 0.0 && on[3] >= 0.0;
     // Lo que no se ve conserva su caja entera, para no dejar una medida imposible.
     let rect = if r[2] > 0.0 && r[3] > 0.0 { r } else { full };
-    Obj { kind, rect, color, ascent: 0.0, layer, seen, ops, at: gs.at, clip: gs.clip, cut: !gs.clip.holds(full), alpha: gs.alpha }
+    Obj { kind, rect, color, ascent: 0.0, layer, seen, xs: vec![], ops, at: gs.at, clip: gs.clip, cut: !gs.clip.holds(full), alpha: gs.alpha }
 }
 
 /// Intersección. Sin nada en común, el ancho o el alto quedan negativos.

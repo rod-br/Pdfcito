@@ -1,11 +1,13 @@
 //! Todo lo que no es interfaz: modelo, lectura, escritura y conversión.
 pub mod content;
 pub mod export;
+pub mod find;
 pub mod flow;
 pub mod fonts;
 pub mod images;
 pub mod import;
 pub mod layers;
+pub mod lines;
 pub mod model;
 pub mod render;
 pub mod sign;

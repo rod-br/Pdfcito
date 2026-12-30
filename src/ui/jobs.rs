@@ -1,5 +1,6 @@
 //! Trabajo en segundo plano: la interfaz nunca espera.
 use crate::core::content::PageContent;
+use crate::core::find::Words;
 use crate::core::images::Tweaks;
 use crate::core::model::*;
 use crate::core::{Res, render};
@@ -63,6 +64,8 @@ pub enum Want {
     Page(Key, Arc<Doc>, Box<Page>),
     Tile { hash: u64, scale: u32, doc: Arc<Doc>, what: What },
     Content(u32, usize, Arc<Source>),
+    /// Sólo lo que está escrito, para buscar.
+    Words(u32, usize, Arc<Source>),
 }
 impl Want {
     fn id(&self) -> (u8, u64, u64, u32) {
@@ -70,6 +73,7 @@ impl Want {
             Want::Page(k, ..) => (0, k.page, k.hash, k.scale),
             Want::Tile { hash, scale, .. } => (1, *hash, 0, *scale),
             Want::Content(s, i, _) => (2, *s as u64, *i as u64, 0),
+            Want::Words(s, i, _) => (3, *s as u64, *i as u64, 0),
         }
     }
 }
@@ -78,6 +82,7 @@ pub enum Got {
     /// Con el aire que quedó alrededor, en puntos.
     Tile { hash: u64, scale: u32, img: Res<(egui::ColorImage, f32)> },
     Content(u32, usize, Res<Arc<PageContent>>),
+    Words(u32, usize, Res<Words>),
 }
 
 type Queue = (Mutex<(Vec<Want>, HashSet<(u8, u64, u64, u32)>)>, Condvar);
@@ -170,5 +175,6 @@ fn work(w: Want) -> Got {
             }
         }) },
         Want::Content(s, i, src) => Got::Content(s, i, safe(|| src.content(i))),
+        Want::Words(s, i, src) => Got::Words(s, i, safe(|| src.words(i))),
     }
 }

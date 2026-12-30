@@ -3,6 +3,7 @@
 //! Espacio base de una página: puntos PDF, origen arriba a la izquierda, `y` hacia abajo,
 //! con el `/Rotate` original ya aplicado. La rotación que elige la persona va aparte.
 use super::content::PageContent;
+use super::find::Words;
 use super::images::Tweaks;
 use super::{Res, layers};
 use serde::{Deserialize, Serialize};
@@ -79,6 +80,11 @@ impl Source {
         }
         v.push((index, c.clone()));
         Ok(c)
+    }
+    /// Los renglones de una página, para buscar en ellos. No desaloja a las que se están mirando.
+    pub fn words(&self, index: usize) -> Res<Words> {
+        let ready = self.read.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.0 == index).map(|p| p.1.clone());
+        Ok(match ready { Some(c) => Words::of(&c), None => Words::of(&PageContent::load(&*self.doc()?, index)?) })
     }
 }
 

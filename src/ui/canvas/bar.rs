@@ -1,4 +1,5 @@
 //! La barra del costado para recorrer documentos largos: aparece al moverse, se agarra y dice por qué hoja va.
+//! Mientras se busca, muestra en qué partes hay algo.
 use super::*;
 use crate::ui::widgets::spring;
 
@@ -51,14 +52,25 @@ impl Canvas {
         let near = held || r.hovered();
         let rest = LINGER - (now - self.bar.moved);
         if !near && rest > 0.0 { ctx.request_repaint_after(std::time::Duration::from_secs_f64(rest + 0.02)) }
-        let a = spring(ctx, Id::unique("riel-a"), (near || rest > 0.0) as u8 as f32, 14.0, 0.0);
+        let a = spring(ctx, Id::unique("riel-a"), (near || rest > 0.0 || self.found.on) as u8 as f32, 14.0, 0.0);
         let wide = spring(ctx, Id::unique("riel-ancho"), near as u8 as f32, 20.0, 0.3);
         let tag = spring(ctx, Id::unique("riel-globo"), held as u8 as f32, 20.0, 0.3);
         if a < 0.01 { return }
         let (c, w) = (pal(), lerp(5.0, 10.0, wide));
         let paint = ui.painter().with_clip_rect(self.rect);
         let bar = Rect::from_center_size(pos2(v.right() - 4.0 - w / 2.0, place(if held { self.to.y } else { self.pos.y })), vec2(w, len));
-        paint.rect_filled(bar, w / 2.0, c.ink.gamma_multiply(a * lerp(0.28, 0.6, wide.min(1.0))));
+        let lit = self.lit().clamp(0.0, 1.0);
+        let all = if lit > 0.01 { self.ticks(doc) } else { vec![] };
+        let at = |y: f32| (track.top() + ((y - lo + see / 2.0) / (run + see)).clamp(0.0, 1.0) * track.height()).round();
+        let tick = |y: f32, w: f32, col: Color32| { paint.rect_filled(Rect::from_center_size(pos2(v.right() - 1.0 - w / 2.0, y), vec2(w * lit, 3.0)), 1.5, col.gamma_multiply(lit)); };
+        // Uno por altura: en un libro caen muchos en el mismo lugar.
+        let mut last = f32::MIN;
+        for y in all.iter().map(|t| at(t.0)) {
+            if y != last { tick(y, 13.0, c.yellow) }
+            last = y;
+        }
+        paint.rect_filled(bar, w / 2.0, c.ink.gamma_multiply(a * lerp(lerp(0.28, 0.5, lit), 0.65, wide.min(1.0))));
+        if let Some((y, _)) = all.iter().find(|t| t.1) { tick(at(*y), 17.0, marks::EDGE) }
         if tag > 0.02 {
             let page = if self.mode == Mode::Edit { self.current } else {
                 // La primera de la fila que queda al medio.

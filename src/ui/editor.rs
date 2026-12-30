@@ -1,5 +1,6 @@
 //! Editor: documento, historial, barras y paneles, acomodados al tamaño de la ventana.
 mod cmd;
+mod find;
 mod layers;
 mod past;
 mod props;
@@ -79,6 +80,7 @@ pub struct Editor {
     shelf: Rect,
     /// El número de hoja que se está escribiendo, y si recién se abrió.
     jump: Option<(String, bool)>,
+    finder: find::Finder,
 }
 
 /// Quién pide el color cuando el cuentagotas se usa desde la barra.
@@ -110,7 +112,7 @@ impl Editor {
         Self {
             snap: Arc::new(doc.clone()), base: state(&doc), doc, canvas: Canvas::default(), recent: recent.unwrap_or_else(fresh_id), path: None, replaces: None,
             render: Renderer::new(ctx), undo: vec![], redo: vec![], cut: false, seen_steps: 0, dirty: false, unsaved: None, font_filter: String::new(), special: None,
-            is_text: false, last_shape: ShapeKind::Rect, list: Default::default(), uid: fresh_id(), queue: vec![], tab: Tab::Layers, low: Tab::Layers, open: false, zen: false, mood: None, shelf: Rect::NOTHING, jump: None,
+            is_text: false, last_shape: ShapeKind::Rect, list: Default::default(), uid: fresh_id(), queue: vec![], tab: Tab::Layers, low: Tab::Layers, open: false, zen: false, mood: None, shelf: Rect::NOTHING, jump: None, finder: Default::default(),
         }
     }
     /// El estado actual pasa a ser el punto de partida: no se puede deshacer más atrás.
@@ -124,11 +126,13 @@ impl Editor {
         self.dirty = true;
         self.snap = Arc::new(self.doc.clone());
     }
-    fn commit(&mut self) {
+    fn commit(&mut self) { self.commit_as(None) }
+    /// Cierra el paso con un nombre propio, si ya se sabe qué fue.
+    fn commit_as(&mut self, label: Option<Label>) {
         self.dirty = false;
         let now = state(&self.doc);
         if now == self.base { return }
-        let label = past::describe(&self.base, &now);
+        let label = label.unwrap_or_else(|| past::describe(&self.base, &now));
         self.mood = cito::mood(label.glyph);
         self.undo.push((std::mem::replace(&mut self.base, now), label));
         if self.undo.len() > 200 { self.undo.remove(0); self.cut = true }
@@ -298,6 +302,7 @@ impl Editor {
     fn keys(&mut self, ctx: &egui::Context) {
         // Con un menú abierto o la lupa en la mano, las teclas son de ellos.
         let taken = egui::Popup::is_any_open(ctx) || Dropper::with(ctx, |d| d.wants.is_some());
+        if !taken { self.seek_keys(ctx) }
         if taken || ctx.egui_wants_keyboard_input() || self.canvas.typing.is_some() { return }
         let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         let (cmd, shift, none) = (Modifiers::COMMAND, Modifiers::SHIFT, Modifiers::NONE);
@@ -413,6 +418,7 @@ impl Editor {
         ed.is_text = ed.canvas.page_of(&ed.doc).zip(ed.canvas.only()).is_some_and(|(i, s)| ed.canvas.is_line(&ed.doc.pages[i], s));
 
         let l = ed.layout(app, ui);
+        ed.look(&ctx);
         ed.canvas.catch = app.cito.catch();
         let snap = ed.snap.clone();
         let changed = ui.float(egui::UiBuilder::new().max_rect(l.desk), |ui| {
@@ -437,6 +443,7 @@ impl Editor {
             ed.organize_bar(app, ui, &l);
         }
         ed.nav(app.set.buddy, ui, &l);
+        ed.find_bar(app, ui, &l);
         ed.panels(app, ui, &l);
         ed.top_bar(app, ui, &l);
         ed.way_back(ui, &l);
@@ -458,6 +465,8 @@ impl Editor {
         ctx.request_repaint_after_secs(0.8);
     }
 
+    /// Dónde van los avisos si arriba de la mesa está la búsqueda.
+    pub fn below(&self) -> Option<Pos2> { self.finder.below() }
     /// Cuánto se corrieron las barras para dejar la hoja sola.
     pub fn bare(&self, ctx: &egui::Context) -> f32 {
         spring(ctx, Id::unique("sin-barras"), self.zen as u8 as f32, 15.0, 0.1).max(0.0)
@@ -472,7 +481,7 @@ impl Editor {
         let p = pal();
         let text = ui.painter().layout_no_wrap("Mostrar las barras".into(), theme::strong(13.0), p.ink);
         let size = vec2(text.size().x + 88.0, 38.0);
-        let home = Rect::from_min_size(pos2(l.desk.right() - size.x - 14.0, l.desk.top() + 14.0), size);
+        let home = Rect::from_min_size(pos2(l.desk.right() - size.x - 14.0, l.desk.top() + 14.0 + self.finder.cover()), size);
         let over = ui.rect_contains_pointer(home);
         let a = spring(ui.ctx(), id.with("a"), (self.zen && (still < 2.4 || over)) as u8 as f32, 16.0, 0.15);
         if a < 0.01 { return }
@@ -557,6 +566,7 @@ impl Editor {
                 let b = widgets::icon(ui, ic::DOTS_THREE_VERTICAL, "Más", false);
                 egui::Popup::menu(&b).show(|ui| {
                     widgets::menu_look(ui, 210.0);
+                    if widgets::item(ui, ic::MAGNIFYING_GLASS, "Buscar y reemplazar", "Ctrl+F", true) { self.seek() }
                     if widgets::item(ui, ic::SIGNATURE, "Firmar", "", true) { app.dialog = Some(Dialog::Sign(Default::default())) }
                     if widgets::item(ui, ic::FLOPPY_DISK, "Guardar proyecto", "Ctrl+S", true) { self.ask(|app, _| app.save_project(false)) }
                     if widgets::item(ui, ic::PRINTER, "Imprimir", "Ctrl+P", true) { self.ask(|app, _| app.print()) }
@@ -571,6 +581,7 @@ impl Editor {
                 if widgets::icon(ui, ic::PRINTER, "Imprimir (Ctrl+P)", false).clicked() { self.ask(|app, _| app.print()) }
                 if widgets::icon(ui, ic::FLOPPY_DISK, "Guardar proyecto (Ctrl+S)", false).clicked() { self.ask(|app, _| app.save_project(false)) }
                 if widgets::icon(ui, if self.zen { ic::CORNERS_IN } else { ic::CORNERS_OUT }, if self.zen { "Mostrar las barras (F)" } else { "Ver sólo la hoja (F)" }, self.zen).clicked() { self.zen = !self.zen }
+                if widgets::icon(ui, ic::MAGNIFYING_GLASS, "Buscar y reemplazar (Ctrl+F)", self.finder.open).clicked() { if self.finder.open { self.found() } else { self.seek() } }
             }
             ui.min_rect().left()
         });
@@ -758,8 +769,9 @@ impl Editor {
         let w = 5.0 * 32.0 + if color.is_some() { 32.0 } else { 0.0 } + if write { 32.0 } else { 0.0 } + 14.0;
         // Arriba de la manija de girar o, si no hay lugar, abajo.
         let mut y = b.top() - 27.0 - 12.0 - 26.0;
-        if y - 22.0 < l.view.top() { y = b.bottom() + 32.0 }
-        let y = y.clamp(l.view.top() + 30.0, (l.view.bottom() - 78.0).max(l.view.top() + 30.0));
+        let top = l.view.top() + self.finder.cover();
+        if y - 22.0 < top { y = b.bottom() + 32.0 }
+        let y = y.clamp(top + 30.0, (l.view.bottom() - 78.0).max(top + 30.0));
         let x = b.center().x.clamp(l.view.left() + w / 2.0 + 6.0, (l.view.right() - w / 2.0 - 6.0).max(l.view.left() + w / 2.0 + 6.0));
         let r = Rect::from_center_size(pos2(x, y + (1.0 - a) * 10.0), vec2(w, 42.0));
         ui.float(egui::UiBuilder::new().max_rect(r).id_salt("rapida"), |ui| {
@@ -822,6 +834,7 @@ impl Editor {
         if self.canvas.sel.is_empty() {
             show(ui, self, &[Cmd::Paste, Cmd::All, Cmd::Shot]);
             line(ui);
+            if widgets::item(ui, ic::MAGNIFYING_GLASS, "Buscar y reemplazar", "Ctrl+F", true) { self.seek() }
             let i = self.focus_page();
             if widgets::item(ui, ic::FILE_PLUS, "Hoja en blanco después", "", true) { self.blank_after(i) }
             if widgets::item(ui, ic::ARROW_CLOCKWISE, "Girar la hoja", "", true) { self.turn_pages(1) }
@@ -876,9 +889,11 @@ impl Editor {
         if l.show < 0.02 { return }
         let edit = self.canvas.mode == Mode::Edit;
         let (wide, rest) = if edit { ((38.0 + n.to_string().len() as f32 * 16.0).max(66.0), 210.0) } else { (82.0, 148.0) };
-        // En una ventana angosta se corre un poco: a la derecha está sentado Cito.
+        // En una ventana angosta se corre un poco: a la derecha está sentado Cito, y con un panel abierto queda poco lugar.
         let half = (wide + rest) / 2.0;
-        let x = if buddy && l.room == Room::Small { l.view.center().x.min(l.desk.right() - 84.0 - half).max(l.desk.left() + 8.0 + half) } else { l.view.center().x };
+        let small = l.room == Room::Small;
+        let left = if !small && l.dock.bottom() > y - 24.0 { l.dock.right() } else { l.desk.left() };
+        let x = l.view.center().x.min(l.desk.right() - if buddy && small { 84.0 } else { 12.0 } - half).max(left + 8.0 + half);
         let b = Rect::from_center_size(pos2(x, y), vec2(290.0, 38.0));
         self.shelf = pill(ui, "nav", b, 0.0, |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;

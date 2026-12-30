@@ -16,7 +16,7 @@ enum At {
 }
 
 /// Consejos. El orden no se toca: los ya dichos se recuerdan por número.
-const TIPS: [(At, &str); 48] = [
+const TIPS: [(At, &str); 49] = [
     (At::Home, "Soltá varios archivos juntos y te los uno en un solo PDF."),
     (At::Home, "También abro Word, Excel, Markdown y fotos. No soy delicado."),
     (At::Home, "Lo último que hiciste te espera acá abajo, tal como lo dejaste."),
@@ -65,6 +65,7 @@ const TIPS: [(At, &str); 48] = [
     (At::Edit, "¿Sacaste una captura? Ctrl+V y queda pegada en la hoja."),
     (At::Sel, "Ctrl+Mayús+C copia esto como imagen, para pegarlo en un mail o un chat."),
     (At::Edit, "Tocá el número de hoja y escribí a cuál ir."),
+    (At::Edit, "Ctrl+F busca una palabra en todas las hojas. Y la cambia por otra."),
 ];
 
 const JOKES: [&str; 48] = [
@@ -139,6 +140,7 @@ pub fn remark(a: super::Act) -> &'static [&'static str] {
         Lock => &["De acá no se mueve."],
         Cover => &["Yo no vi nada.", "¿Qué cosa? ¿Dónde?"],
         Lens => &["¿Estás buscando píxeles?", "Desde acá se ve hasta el arrepentimiento."],
+        Seek => &["Si está, lo encuentro.", "¿Qué se te perdió?", "Olfateando…"],
         _ => &[],
     }
 }

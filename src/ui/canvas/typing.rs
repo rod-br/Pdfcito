@@ -1,7 +1,8 @@
 //! Escribir sobre la hoja: cuadros nuevos y renglones que ya venían en el PDF.
 use super::*;
-use crate::core::content::{Obj, ObjKind};
-use crate::core::{export, fonts};
+use crate::core::content::ObjKind;
+use crate::core::lines::{self, Line};
+use crate::core::fonts;
 use eframe::egui::text::LayoutJob;
 
 pub enum Typing {
@@ -11,51 +12,14 @@ pub enum Typing {
     Original { page: u64, sel: Sel, text: String, before: String },
 }
 
-/// Un renglón del PDF listo para reescribir.
-struct Line {
-    pc: Arc<PageContent>,
-    edit: ObjEdit,
-    rect: [f32; 4],
-    /// Giro que se le dio, aparte del que ya traía.
-    angle: f32,
-    /// Cuánto se agrandó respecto del archivo.
-    k: (f32, f32),
-}
-impl Line {
-    fn obj(&self) -> &Obj {
-        &self.pc.objects[self.edit.obj]
-    }
-}
-
-/// Alineación de un renglón según de qué lado se apoya.
-fn align(side: f32) -> (egui::Align, Align) {
-    if side == 0.0 { (egui::Align::LEFT, Align::Left) } else if side == 1.0 { (egui::Align::RIGHT, Align::Right) } else { (egui::Align::Center, Align::Center) }
-}
-
 impl Canvas {
     fn line(&self, p: &Page, s: Sel) -> Option<Line> {
-        let line = match s {
-            Sel::Obj(o) => {
-                let pc = self.contents_of(p)?.clone();
-                let edit = p.edit(o).cloned().unwrap_or(ObjEdit::new(o));
-                Line { rect: obj_rect(p, &pc, o), angle: edit.angle, k: (p.xf.s * edit.s.0, p.xf.s * edit.s.1), pc, edit }
-            }
-            Sel::El(id) => {
-                let e = p.elements.iter().find(|e| e.id == id)?;
-                let Kind::Object { src, index, edit } = &e.kind else { return None };
-                let pc = self.contents.get(&(*src, *index))?.as_ref().ok()?.clone();
-                let n = pc.natural(edit);
-                Line { rect: e.rect, angle: e.angle, k: (e.rect[2] / n[2].max(0.01), e.rect[3] / n[3].max(0.01)), pc, edit: (**edit).clone() }
-            }
-        };
-        matches!(line.pc.objects.get(line.edit.obj)?.kind, ObjKind::Text { .. }).then_some(line)
+        Line::of(p, s.spot(), &|src, index| self.contents.get(&(src, index))?.as_ref().ok().cloned())
     }
     /// El texto de una capa o de un renglón del PDF, con sus cambios.
     pub fn words(&self, p: &Page, s: Sel) -> Option<String> {
         if let Sel::El(id) = s && let Some(Kind::Text { text, .. }) = p.elements.iter().find(|e| e.id == id).map(|e| &e.kind) { return Some(text.clone()) }
-        let l = self.line(p, s)?;
-        let ObjKind::Text { text, .. } = &l.obj().kind else { return None };
-        Some(l.edit.text.clone().unwrap_or_else(|| text.trim_end().into()))
+        self.line(p, s).map(|l| l.text())
     }
     /// ¿Es un renglón del PDF que se puede reescribir?
     pub fn is_line(&self, p: &Page, s: Sel) -> bool {
@@ -104,10 +68,7 @@ impl Canvas {
                 };
                 let out = ui.put(rect, egui::TextEdit::multiline(text).id(edit_id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_width(rect.width()).desired_rows(1).align(Align2([al, egui::Align::TOP])).layouter(&mut layout));
                 if out.changed() {
-                    let h = export::text_height(style, text, e.rect[2]);
-                    // Crece hacia abajo, también si está girado.
-                    let d = turn(vec2(0.0, (h - e.rect[3]) / 2.0), e.angle.to_radians());
-                    e.rect = [e.rect[0] + d.x, e.rect[1] + d.y - (h - e.rect[3]) / 2.0, e.rect[2], h];
+                    lines::settle(e);
                     changed = true;
                 }
                 out
@@ -127,9 +88,9 @@ impl Canvas {
                 let top = mid + vec2(-r[2] / 2.0, o.ascent * l.k.1 - r[3] / 2.0) * tf.k - vec2(0.0, asc);
                 let w = (fonts::width(&fonts::face(&key), size, text) + size * 1.5).max(r[2] * tf.k + 8.0);
                 // Crece para el lado libre: un precio de una columna sigue alineado con los demás.
-                let side = l.pc.side(l.edit.obj);
+                let side = l.side();
                 let rect = Rect::from_min_size(top + vec2(side * (r[2] * tf.k - w), 0.0), vec2(w, g.size().y));
-                let al = align(side).0;
+                let al = if side == 0.0 { egui::Align::LEFT } else if side == 1.0 { egui::Align::RIGHT } else { egui::Align::Center };
                 // Mientras se prepara la hoja sin este renglón se sigue viendo el de verdad.
                 let ready = matches!(sel, Sel::El(_)) || self.lift.as_ref().is_some_and(|l| l.show);
                 if !ready && self.lift.as_ref().is_some_and(|l| self.bad.contains(&l.hash)) { ui.painter().rect_filled(rect.expand(3.0), 3, Color32::WHITE); }
@@ -175,65 +136,26 @@ impl Canvas {
     }
 
     /// Cambia el texto de un renglón del PDF, con su misma fuente si alcanza.
-    pub fn replace_text(&mut self, doc: &mut Doc, i: usize, s: Sel, text: &str) {
-        let Some(l) = self.line(&doc.pages[i], s) else { return };
+    fn replace_text(&mut self, doc: &mut Doc, i: usize, s: Sel, text: &str) {
         if text.trim().is_empty() {
             self.select(doc.pages[i].id, vec![s]);
             self.delete(doc);
-        } else if !l.pc.can_encode(l.edit.obj, text) {
-            self.convert(doc, i, s, Some(text));
         } else {
-            let new = l.pc.reworded(&l.edit, text);
-            let n = l.pc.natural(&new);
-            match s {
-                Sel::Obj(o) => *doc.pages[i].edit_mut(o) = new,
-                Sel::El(id) => {
-                    let Some(e) = doc.pages[i].elements.iter_mut().find(|e| e.id == id) else { return };
-                    // El lado donde se apoya queda donde estaba, aunque esté girado.
-                    let w = n[2] * l.k.0;
-                    let d = turn(vec2((w - l.rect[2]) * (0.5 - l.pc.side(l.edit.obj)), 0.0), l.angle.to_radians());
-                    e.rect = [l.rect[0] + d.x - (w - l.rect[2]) / 2.0, l.rect[1] + d.y, w, l.rect[3]];
-                    e.kind = match &e.kind { Kind::Object { src, index, .. } => Kind::Object { src: *src, index: *index, edit: Box::new(new) }, k => k.clone() };
-                }
-            }
+            self.reline(doc, i, |p, read, id| lines::rewrite(p, s.spot(), text, read, id));
         }
     }
     /// Pasa un renglón del PDF a un cuadro de texto común.
-    pub fn convert(&mut self, doc: &mut Doc, i: usize, s: Sel, new: Option<&str>) {
-        let Some(l) = self.line(&doc.pages[i], s) else { return };
-        let o = l.obj();
-        let ObjKind::Text { text, font, size, angle } = &o.kind else { return };
-        let text = new.map(str::to_string).or(l.edit.text.clone()).unwrap_or(text.trim_end().into());
-        let side = l.pc.side(l.edit.obj);
-        let style = TextStyle { font: fonts::similar(font), size: size * l.k.1, color: l.edit.color.unwrap_or(o.color), align: align(side).1, ..Default::default() };
-        let face = fonts::face(&style.font);
-        let (w, h) = (fonts::width(&face, style.size, &text) + 2.0, style.size * style.line);
-        let from = middle(l.rect);
-        // Se apoya en el mismo renglón base; si venía torcido, comparte el centro.
-        let c = if angle.abs() < 0.5 {
-            let base = (h - (face.ascent - face.descent) * style.size) / 2.0 + face.ascent * style.size;
-            vec2(l.rect[0] + side * l.rect[2] + (0.5 - side) * w, l.rect[1] + o.ascent * l.k.1 - base + h / 2.0)
-        } else {
-            from
-        };
-        let c = from + turn(c - from, l.angle.to_radians());
-        let (rect, angle, kind) = ([c.x - w / 2.0, c.y - h / 2.0, w, h], angle + l.angle, Kind::Text { text, style });
-        match s {
-            Sel::Obj(o) => {
-                let id = doc.id();
-                let p = &mut doc.pages[i];
-                let blend = (l.edit.blend != Blend::Normal).then_some(l.edit.blend);
-                p.edit_mut(o).delete = true;
-                p.elements.insert(p.below(), Element { angle, blend, opacity: l.edit.opacity, name: l.edit.name.clone(), ..Element::new(id, rect, kind) });
-                let page = p.id;
-                self.select(page, vec![Sel::El(id)]);
-            }
-            Sel::El(id) => {
-                if let Some(e) = doc.pages[i].elements.iter_mut().find(|e| e.id == id) { (e.rect, e.angle, e.kind) = (rect, angle, kind) }
-            }
-        }
-        let p = &doc.pages[i];
-        let made = self.ids().first().and_then(|id| p.elements.iter().find(|e| e.id == *id)).cloned();
-        if let Some(e) = made { self.still(p.id, &e) }
+    pub fn convert(&mut self, doc: &mut Doc, i: usize, s: Sel) {
+        self.reline(doc, i, |p, read, id| lines::convert(p, s.spot(), None, read, id));
+    }
+    /// Si un renglón pasó a ser una capa, queda elegida.
+    fn reline(&mut self, doc: &mut Doc, i: usize, f: impl FnOnce(&mut Page, lines::Read, &mut dyn FnMut() -> u64) -> Option<u64>) {
+        let Doc { pages, next, .. } = doc;
+        let p = &mut pages[i];
+        let made = f(p, &|src, index| self.contents.get(&(src, index))?.as_ref().ok().cloned(), &mut || { *next += 1; *next });
+        let Some(e) = made.and_then(|id| p.elements.iter().find(|e| e.id == id)) else { return };
+        let (page, e) = (p.id, e.clone());
+        self.select(page, vec![Sel::El(e.id)]);
+        self.still(page, &e);
     }
 }

@@ -2,6 +2,8 @@
 use super::*;
 use crate::core::content::{self, ObjKind};
 use crate::core::export;
+use crate::core::find::Spot;
+use crate::core::lines::obj_rect;
 use crate::ui::draw::{grow, normalize, smooth};
 use crate::ui::widgets::spring;
 
@@ -11,6 +13,12 @@ pub enum Sel {
     El(u64),
     /// Un objeto del PDF original.
     Obj(usize),
+}
+impl Sel {
+    /// Cómo lo llama el núcleo.
+    pub fn spot(self) -> Spot {
+        match self { Sel::El(id) => Spot::El(id), Sel::Obj(o) => Spot::Obj(o) }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Side {
@@ -48,14 +56,6 @@ const MM: f32 = 0.352_778;
 /// Aire en pantalla entre lo elegido y su marco, para que las manijas no tapen.
 const AIR: f32 = 5.0;
 
-/// Rectángulo de un objeto original en la hoja, con sus cambios y el acomodo de la página.
-pub fn obj_rect(p: &Page, pc: &PageContent, i: usize) -> [f32; 4] {
-    let r = match p.edit(i) {
-        Some(e) => e.apply(pc.natural(e)),
-        None => pc.objects.get(i).map_or([0.0; 4], |o| o.rect),
-    };
-    [r[0] * p.xf.s + p.xf.dx, r[1] * p.xf.s + p.xf.dy, r[2] * p.xf.s, r[3] * p.xf.s]
-}
 fn within(r: [f32; 4], angle: f32, p: Vec2, pad: f32) -> bool {
     let v = turn(p - middle(r), -angle.to_radians());
     v.x.abs() <= r[2] / 2.0 + pad && v.y.abs() <= r[3] / 2.0 + pad

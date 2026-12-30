@@ -836,7 +836,7 @@ fn settings_ui(app: &mut App, ui: &mut Ui) -> Do {
     widgets::title(ui, "Atajos");
     egui::Grid::new("atajos").num_columns(if wide { 4 } else { 2 }).spacing([16.0, 5.0]).show(ui, |ui| {
         for (i, (k, t)) in [
-            ("Ctrl + O", "Abrir"), ("Ctrl + S", "Guardar proyecto"), ("Ctrl + E", "Exportar"), ("Ctrl + P", "Imprimir"), ("Ctrl + Z / Y", "Deshacer y rehacer"), ("Ctrl + C / V", "Copiar y pegar"), ("Ctrl + D", "Duplicar"), ("Ctrl + G", "Agrupar"), ("Ctrl + L / H", "Trabar y ocultar"),
+            ("Ctrl + O", "Abrir"), ("Ctrl + S", "Guardar proyecto"), ("Ctrl + E", "Exportar"), ("Ctrl + P", "Imprimir"), ("Ctrl + F", "Buscar y reemplazar"), ("Ctrl + Z / Y", "Deshacer y rehacer"), ("Ctrl + C / V", "Copiar y pegar"), ("Ctrl + Mayús + C", "Copiar como imagen"), ("Ctrl + D", "Duplicar"), ("Ctrl + G", "Agrupar"), ("Ctrl + L / H", "Trabar y ocultar"),
             ("Ctrl + rueda", "Acercar y alejar"), ("Ctrl + 0", "Ajustar a la ventana"), ("Espacio", "Arrastrar la vista"), ("Inicio / Fin", "Primera y última hoja"), ("F", "Ver sólo la hoja"), ("V  T  P  M", "Elegir, texto, lápiz, marcador"),
             ("R  O  A  L", "Rectángulo, elipse, flecha, línea"), ("X  K  I", "Censurar, recortar, tomar color"), ("Flechas", "Mover; con Mayús, de a 10"),
         ].into_iter().enumerate() {

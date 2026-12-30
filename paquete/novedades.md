@@ -16,6 +16,7 @@ Editá, juntá, convertí y firmá PDFs e imágenes sin salir de tu compu, con u
 ## Qué trae
 
 - **Capas sobre un PDF ya hecho**: cada texto, imagen y trazo se toca por separado, con 16 modos de fusión, opacidad, sombra, carpetas, ajustes e historial.
+- **Buscar y reemplazar** una palabra en todas las hojas, de a una o de una vez.
 - **Cambiar textos** respetando su letra y alineación, robar colores, recortar, censurar de verdad, numerar y poner marca de agua.
 - **Organizar hojas**: unir, girar, duplicar, reordenar, extraer y poner varias por carilla.
 - **Firmar** a mano, con letra, con una foto o con certificado digital. Contraseña AES de 256 bits.

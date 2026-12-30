@@ -68,6 +68,8 @@ pub enum Act {
     /// Se prendió o se apagó la luz.
     Light(bool),
     Lens,
+    /// Te ayuda a buscar.
+    Seek,
     Purr,
     Poke,
     Held,
@@ -193,7 +195,7 @@ impl Play {
             Act::Nod => self.nod(),
             Act::Nope => self.nope(),
             Act::Light(on) => if on { self.dazzled() } else { self.dusk() },
-            Act::Lens => self.lens(),
+            Act::Lens | Act::Seek => self.lens(),
             Act::Purr => self.purr(),
             Act::Poke => self.poke(),
             Act::Held => self.held(),

@@ -1,5 +1,6 @@
-//! El lienzo: cámara, hojas animadas y pintura. Elegir y mover capas está en `pick`; escribir, en `typing`; la barra del costado, en `bar`.
+//! El lienzo: cámara, hojas animadas y pintura. Elegir y mover capas está en `pick`; escribir, en `typing`; la barra del costado, en `bar`; lo que se busca, en `marks`.
 mod bar;
+mod marks;
 mod pick;
 mod typing;
 
@@ -23,7 +24,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-pub use pick::{Sel, Side, obj_rect};
+pub use crate::core::lines::obj_rect;
+pub use pick::{Sel, Side};
 pub use typing::Typing;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -223,6 +225,8 @@ pub struct Canvas {
     /// Trazo al que se le suman los siguientes.
     ink: Option<(u64, u64)>,
     bar: bar::Bar,
+    /// Lo que se está buscando.
+    pub found: marks::Found,
 }
 
 pub const GAP: f32 = 30.0;
@@ -238,7 +242,7 @@ impl Default for Canvas {
             zoom: 1.0, zoom_to: 1.0, point: None, trial: None, extra: None, catch: None, veil: None, resp: None, art: Art::default(), pos: Vec2::ZERO, to: Vec2::ZERO, views: HashMap::new(),
             tex: HashMap::new(), holes: vec![], bad: HashSet::new(), lift: None, errors: HashMap::new(), ghosts: vec![], drag: None, anchor: None, rect: Rect::NOTHING,
             view: Rect::NOTHING, fit: true, shape: None, auto: true, typing_focus: false, clock: 0.0, wave: -9.0, last: None, known: HashSet::new(), seen: HashMap::new(),
-            motions: HashMap::new(), gone: vec![], guides: vec![], hint: None, hover: None, halo: None, pop: (0, 0.0), ink: None, bar: Default::default(),
+            motions: HashMap::new(), gone: vec![], guides: vec![], hint: None, hover: None, halo: None, pop: (0, 0.0), ink: None, bar: Default::default(), found: Default::default(),
         }
     }
 }
@@ -375,6 +379,8 @@ impl Canvas {
                 Got::Page(k, Err(e)) => { if k.page & HOLE == 0 { self.errors.insert(k.page, e); } else { self.bad.insert(k.hash); } }
                 Got::Tile { hash, scale, img } => self.art.receive(ctx, hash, scale, img),
                 Got::Content(s, i, r) => { self.contents.insert((s, i), r); }
+                // Una hoja que no se deja leer no tiene nada para encontrar.
+                Got::Words(s, i, r) => self.learn(s, i, r.unwrap_or_default()),
             }
         }
     }
@@ -516,6 +522,7 @@ impl Canvas {
         self.gone.retain(|g| now - g.born < FLY);
         self.motions.retain(|_, m| now - m.born < 0.4);
         if !self.gone.is_empty() || !self.motions.is_empty() || !self.ghosts.is_empty() { ctx.request_repaint() }
+        self.glow(ui, doc, &tfs, &visible, fonts, now);
         self.overlay(ui, doc, &tfs, &visible, fonts, now);
         changed |= self.type_over(ui, doc, &tfs, fonts);
         self.slide(ui, doc, now);
@@ -788,6 +795,7 @@ impl Canvas {
                 want.push(Want::Page(Key { page: p.id, hash: page_hash(p, doc), scale: 40 }, snap.clone(), Box::new(p.clone())));
             }
         }
+        self.unread(doc, &mut want);
         r.want(want);
         self.art.sweep(pass);
         if self.tex.len() > 90 {

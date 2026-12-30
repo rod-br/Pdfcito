@@ -60,6 +60,10 @@ Doble clic sobre un texto y escribís. Conserva su letra y su alineación: un pr
 
 ![Cambiar un precio, robar un color y mover un dibujo](docs/editar.gif)
 
+<kbd>Ctrl</kbd> <kbd>F</kbd> busca una palabra en todas las hojas y la cambia por otra, de a una o todas juntas. Lo que sigue en el renglón se corre para hacerle lugar.
+
+![Buscar una palabra y cambiarla en todo el documento](docs/buscar.gif)
+
 - Texto nuevo, lápiz, resaltador que se acomoda a los renglones, formas, flechas, tildes para formularios e imágenes
 - Las fuentes se prueban sobre la hoja al recorrer la lista
 - Recorte con bordes que se arrastran, ajuste automático al contenido y el mismo corte en todas las hojas
@@ -165,6 +169,7 @@ cargo run --release
 | Tecla | Qué hace |
 |---|---|
 | <kbd>Ctrl</kbd> <kbd>O</kbd> · <kbd>S</kbd> · <kbd>E</kbd> · <kbd>P</kbd> | Abrir, guardar proyecto, exportar, imprimir |
+| <kbd>Ctrl</kbd> <kbd>F</kbd> · <kbd>F3</kbd> | Buscar y reemplazar; siguiente, y con <kbd>Mayús</kbd> el anterior |
 | <kbd>Ctrl</kbd> <kbd>Z</kbd> · <kbd>Y</kbd> | Deshacer, rehacer |
 | <kbd>Ctrl</kbd> <kbd>C</kbd> · <kbd>X</kbd> · <kbd>V</kbd> · <kbd>D</kbd> | Copiar, cortar, pegar, duplicar |
 | <kbd>Ctrl</kbd> <kbd>Mayús</kbd> <kbd>C</kbd> | Copiar como imagen |
@@ -183,7 +188,7 @@ Al arrastrar, <kbd>Mayús</kbd> mantiene la dirección o la proporción, <kbd>Al
 
 ## Lo que todavía no hace
 
-- **Texto escaneado**: no reconoce letras dentro de una foto (OCR).
+- **Texto escaneado**: no reconoce letras dentro de una foto (OCR), así que tampoco puede buscarlas.
 - **Fuentes incompletas**: si el PDF no trae una letra que escribís, usa la fuente más parecida.
 - **Documentos de Office**: conserva texto, tablas e imágenes, no el diseño exacto.
 - **Índice y enlaces internos** del PDF original no pasan al exportado. Los enlaces web sí.
@@ -199,6 +204,8 @@ Al arrastrar, <kbd>Mayús</kbd> mantiene la dirección o la proporción, <kbd>Al
  ├── core/            sin interfaz, con pruebas
  │   ├── model        documento, hojas, capas y ediciones
  │   ├── content      intérprete del contenido de cada PDF
+ │   ├── find         buscar una palabra en el documento
+ │   ├── lines        reescribir un renglón y correr lo que sigue
  │   ├── layers       capas propias del PDF, prendidas o apagadas
  │   ├── trim         recortar una hoja o todas
  │   ├── export       arma el PDF final

@@ -209,7 +209,7 @@ impl Editor {
             if widgets::button_sized(ui, ic::PENCIL_SIMPLE, "Cambiar el texto", Look::Primary, ui.available_width()).on_hover_text("También con doble clic. Si la fuente del PDF no trae alguna letra, uso la más parecida.").clicked() { self.canvas.start_typing(&self.doc, pi, Sel::Obj(o)) }
             if widgets::button_sized(ui, ic::TEXTBOX, "Pasar a cuadro editable", Look::Soft, ui.available_width()).on_hover_text("Permite cambiarle la fuente, partirlo en renglones y girarlo").clicked() {
                 let Editor { canvas, doc, .. } = self;
-                canvas.convert(doc, pi, Sel::Obj(o), None);
+                canvas.convert(doc, pi, Sel::Obj(o));
                 return self.touch();
             }
         }

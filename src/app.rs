@@ -134,6 +134,8 @@ impl App {
     pub fn celebrate(&mut self, ctx: &egui::Context) { self.party = Some(ctx.input(|i| i.time)) }
     pub fn toast(&mut self, text: String, good: bool, file: Option<PathBuf>, gift: Option<Gift>) {
         let n = self.toasts.last().map_or(0, |t| t.n + 1);
+        // Lo mismo dos veces seguidas es un solo aviso.
+        self.toasts.retain(|t| t.text != text || t.file.is_some());
         self.toasts.push(Toast { n, text, good, born: -1.0, file, gift });
     }
     pub fn save_settings(&mut self) {
@@ -603,7 +605,8 @@ impl App {
         let now = ui.input(|i| i.time);
         let p = pal();
         let r = ui.ctx().content_rect();
-        let mut y = r.top() + 74.0;
+        let mid = r.center().x + if widgets::room(ui.ctx()) == Room::Small { 0.0 } else { 39.0 };
+        let Pos2 { x: mid, mut y } = self.ed.as_ref().filter(|_| self.screen == Screen::Editor).and_then(Editor::below).unwrap_or(pos2(mid, r.top() + 74.0));
         let mut open = None;
         // Durante una escena esperan: ni le tapan la cara a Cito ni se vencen sin que nadie los lea.
         if !theme::calm() && self.set.scenes && self.busy.as_ref().is_some_and(Show::covers) {
@@ -611,7 +614,6 @@ impl App {
             return self.toasts.iter_mut().filter(|t| t.born >= 0.0).for_each(|t| t.born += gone);
         }
         for t in &mut self.toasts { if t.born < 0.0 { t.born = now } }
-        let mid = r.center().x + if widgets::room(ui.ctx()) == Room::Small { 0.0 } else { 39.0 };
         for t in self.toasts.iter_mut().rev() {
             let life = if t.good { 5.0 } else { 8.0 };
             let age = (now - t.born) as f32;

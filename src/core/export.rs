@@ -31,14 +31,28 @@ pub fn text_lines(style: &TextStyle, text: &str, w: f32) -> Vec<(String, f32, f3
         .enumerate()
         .map(|(i, l)| {
             let lw = fonts::width(&f, style.size, &l);
-            let x = match style.align {
-                Align::Left => 0.0,
-                Align::Center => (w - lw) / 2.0,
-                Align::Right => w - lw,
-            };
-            (l, x, base + i as f32 * lh, lw)
+            (l, start(style, w, lw), base + i as f32 * lh, lw)
         })
         .collect()
+}
+/// Dónde empieza un renglón de ancho `lw` en una caja de ancho `w`.
+fn start(style: &TextStyle, w: f32, lw: f32) -> f32 {
+    match style.align {
+        Align::Left => 0.0,
+        Align::Center => (w - lw) / 2.0,
+        Align::Right => w - lw,
+    }
+}
+/// Cajas que ocupan las letras `from..to` de un cuadro de texto, desde su esquina. Una por renglón.
+pub fn text_boxes(style: &TextStyle, text: &str, w: f32, from: usize, to: usize) -> Vec<[f32; 4]> {
+    let f = fonts::face(&style.font);
+    let lh = style.size * style.line;
+    fonts::rows(&f, style.size, text, w).into_iter().enumerate().filter_map(|(i, (at, l))| {
+        let wide = |n: usize| fonts::width(&f, style.size, &l.chars().take(n).collect::<String>());
+        let n = l.chars().count();
+        let (a, b) = (from.max(at), to.min(at + n));
+        (a < b).then(|| [start(style, w, wide(n)) + wide(a - at), i as f32 * lh, wide(b - at) - wide(a - at), lh])
+    }).collect()
 }
 pub fn text_height(style: &TextStyle, text: &str, w: f32) -> f32 {
     fonts::wrap(&fonts::face(&style.font), style.size, text, w).len() as f32 * style.size * style.line

@@ -159,7 +159,7 @@ impl Editor {
             (Cmd::Spread(x), _) => canvas.distribute(doc, x),
             (Cmd::Loosen, _) => canvas.loosen(doc),
             (Cmd::Write, Some(i)) => { let s = canvas.sel[0]; canvas.start_typing(doc, i, s); false }
-            (Cmd::Box, Some(i)) => { let s = canvas.sel[0]; canvas.convert(doc, i, s, None); true }
+            (Cmd::Box, Some(i)) => { let s = canvas.sel[0]; canvas.convert(doc, i, s); true }
             (Cmd::Group, Some(i)) => {
                 canvas.loosen(doc);
                 let id = doc.id();
