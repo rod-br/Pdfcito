@@ -14,7 +14,8 @@ use crate::ui::stage::{End, Gift, Kind, Show};
 use crate::ui::fx::{back, part};
 use crate::ui::theme::{self, Fonts, mix, pal};
 use crate::ui::widgets::{self, Float, Room, ease, spring};
-use crate::ui::{ask, dialogs, home, picker};
+use crate::ui::ask::{self, Ask};
+use crate::ui::{dialogs, home, picker};
 use eframe::egui::{self, Align2, Id, Key, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use egui_phosphor::regular as ic;
 use std::path::PathBuf;
@@ -87,6 +88,7 @@ pub struct App {
     changed_at: f64,
     #[cfg(target_os = "linux")]
     pub way: Option<crate::ui::wayland::Wayland>,
+    asker: Ask,
 }
 
 impl App {
@@ -101,6 +103,7 @@ impl App {
             thumbs: Default::default(), flight: None, reveal: None, flipping: None, late: vec![], toasts: vec![], party: None, pending: files, settings_dirty: false, shown: Screen::Home, changed_at: 0.0,
             #[cfg(target_os = "linux")]
             way: None,
+            asker: Ask::new(cc),
         }
     }
 
@@ -183,34 +186,47 @@ impl App {
 
     /// Elegir archivos sin frenar la interfaz.
     pub fn pick(&mut self, intent: Intent) {
-        let dir = self.set.last_dir.clone();
-        self.jobs.run(move || {
+        let title = match intent {
+            Intent::Stamp => "Elegí una imagen",
+            Intent::Convert => "Elegí las imágenes",
+            Intent::Sign => "Elegí el PDF para firmar",
+            Intent::Insert(_) => "Elegí qué agregar",
+            Intent::Auto | Intent::Pdf => "Elegí los archivos",
+        };
+        self.ask(title, self.set.last_dir.clone(), move |d| {
             let imgs = crate::core::images::EXTS;
             let docs: Vec<&str> = ["pdf"].iter().chain(import::DOCS).copied().collect();
             let all: Vec<&str> = ["pdfcito"].iter().chain(&docs).chain(imgs).copied().collect();
-            let got = ask::file(dir, |d| match intent {
+            match intent {
                 Intent::Stamp => d.add_filter("Imágenes", imgs).pick_file().map(|f| vec![f]),
                 Intent::Convert => d.add_filter("Imágenes y PDF", &imgs.iter().chain(&["pdf"]).copied().collect::<Vec<_>>()).pick_files(),
                 _ => d.add_filter("Todo lo que abre Pdfcito", &all).add_filter("PDF", &["pdf"]).add_filter("Imágenes", imgs).add_filter("Documentos", &docs).pick_files(),
-            });
-            Box::new(move |app: &mut App, ctx: &egui::Context| match got { Ok(Some(f)) => app.open(ctx, f, intent), Ok(None) => {} Err(e) => app.warn(e) })
-        });
+            }
+        }, move |app, ctx, f| app.open(ctx, f, intent));
+    }
+    /// Muestra un diálogo del sistema sin frenar la interfaz y sigue con lo elegido.
+    pub fn ask<T: Send + 'static>(&mut self, title: &str, dir: Option<PathBuf>, show: impl FnOnce(rfd::FileDialog) -> Option<T> + Send + 'static, then: impl FnOnce(&mut App, &egui::Context, T) + Send + 'static) {
+        self.ask_or(title, dir, show, move |app, ctx, got| match got { Ok(Some(t)) => then(app, ctx, t), Ok(None) => {} Err(e) => app.warn(e) });
+    }
+    fn ask_or<T: Send + 'static>(&mut self, title: &str, dir: Option<PathBuf>, show: impl FnOnce(rfd::FileDialog) -> Option<T> + Send + 'static, then: impl FnOnce(&mut App, &egui::Context, Result<Option<T>, String>) + Send + 'static) {
+        match self.asker.file(title, dir, show) {
+            Some(wait) => self.jobs.run(move || {
+                let got = wait();
+                Box::new(move |app: &mut App, ctx: &egui::Context| then(app, ctx, got))
+            }),
+            None => self.warn("Ya hay un cuadro abierto para elegir archivos".into()),
+        }
     }
     /// Pide dónde guardar y sigue con `then`.
     pub fn pick_save(&mut self, name: &str, ext: &'static str, then: impl FnOnce(&mut App, &egui::Context, PathBuf) + Send + 'static) {
-        let (dir, name) = (self.set.last_dir.clone(), name.to_string());
-        self.jobs.run(move || {
-            // Para pruebas automáticas, donde no hay quien conteste el diálogo.
-            let got = match std::env::var_os("PDFCITO_GUARDAR_EN") {
-                Some(d) => Ok(Some(free_path(d.as_ref(), &name, ext))),
-                None => ask::file(dir, |d| d.set_file_name(format!("{name}.{ext}")).add_filter(ext, &[ext]).save_file())
-                    .map(|p| p.map(|p| if p.extension().is_none() { p.with_extension(ext) } else { p })),
-            };
-            Box::new(move |app: &mut App, ctx: &egui::Context| {
-                let Some(p) = app.or_documents(got, |d| free_path(d, &name, ext)) else { return };
-                app.remember_dir(&p);
-                then(app, ctx, p)
-            })
+        let (n, name) = (name.to_string(), name.to_string());
+        self.ask_or("Guardar como", self.set.last_dir.clone(), move |d| match robot() {
+            Some(d) => Some(free_path(&d, &n, ext)),
+            None => d.set_file_name(format!("{n}.{ext}")).add_filter(ask::kind(ext), &[ext]).save_file().map(|p| if p.extension().is_none() { p.with_extension(ext) } else { p }),
+        }, move |app, ctx, got| {
+            let Some(p) = app.or_documents(got, |d| free_path(d, &name, ext)) else { return };
+            app.remember_dir(&p);
+            then(app, ctx, p)
         });
     }
     /// Lo que se eligió. Si no había con qué elegir, va a Documentos, y se cuenta.
@@ -225,10 +241,8 @@ impl App {
         }
     }
     pub fn pick_folder(&mut self, then: impl FnOnce(&mut App, &egui::Context, PathBuf) + Send + 'static) {
-        let dir = self.set.last_dir.clone();
-        self.jobs.run(move || {
-            let got = match std::env::var_os("PDFCITO_GUARDAR_EN") { Some(d) => Ok(Some(d.into())), None => ask::file(dir, |d| d.pick_folder()) };
-            Box::new(move |app: &mut App, ctx: &egui::Context| if let Some(p) = app.or_documents(got, |d| d.into()) { then(app, ctx, p) })
+        self.ask_or("Elegí dónde guardar", self.set.last_dir.clone(), |d| robot().or_else(|| d.pick_folder()), move |app, ctx, got| {
+            if let Some(p) = app.or_documents(got, |d| d.into()) { then(app, ctx, p) }
         });
     }
     fn remember_dir(&mut self, p: &std::path::Path) {
@@ -459,7 +473,27 @@ impl App {
             if hit(cmd | egui::Modifiers::SHIFT, Key::S) { self.save_project(true) }
             if hit(cmd, Key::S) { self.save_project(false) }
             if hit(cmd, Key::E) { self.dialog = Some(Dialog::Export(Default::default())) }
+            if hit(cmd, Key::P) { self.print() }
         }
+    }
+
+    /// Abre el documento como está ahora en el lector del sistema, que es quien conoce las impresoras.
+    pub fn print(&mut self) {
+        let Some(ed) = &self.ed else { return };
+        let doc = ed.doc.clone();
+        self.say("Lo abro en tu lector de PDF, listo para imprimir");
+        self.jobs.run(move || {
+            let made = (|| -> crate::core::Res<PathBuf> {
+                let bytes = crate::core::export::build(&doc, &(0..doc.pages.len()).collect::<Vec<_>>(), &Default::default())?;
+                // Es de paso: va donde el sistema limpia solo.
+                let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("Pdfcito");
+                std::fs::create_dir_all(&dir).msg("No pude preparar la impresión")?;
+                let f = free_path(&dir, &doc.name, "pdf");
+                store::write_safe(&f, &bytes)?;
+                Ok(f)
+            })();
+            Box::new(move |app: &mut App, _: &egui::Context| if let Err(e) = made.and_then(|f| reveal(&f)) { app.failed(e) })
+        });
     }
 
     pub fn save_project(&mut self, ask: bool) {
@@ -812,6 +846,9 @@ fn folder(f: &std::path::Path) -> Vec<PathBuf> {
     v.sort();
     v
 }
+
+/// La carpeta que contesta los diálogos en las pruebas automáticas, donde no hay nadie que elija.
+fn robot() -> Option<PathBuf> { std::env::var_os("PDFCITO_GUARDAR_EN").map(Into::into) }
 
 /// Abre un archivo o carpeta con el programa del sistema.
 fn reveal(p: &std::path::Path) -> Result<(), String> {

@@ -548,24 +548,27 @@ impl Editor {
         let w = r.width();
         // De más a menos lugar: primero se van los nombres de los botones y después los botones van al menú.
         let (roomy, tight) = (w > 900.0, l.room == Room::Small);
+        let snug = tight || w < 720.0;
         let inner = r.shrink2(vec2(if tight { 8.0 } else { 14.0 }, 0.0));
         let right = ui.float(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = if tight { 2.0 } else { 8.0 };
             if widgets::button(ui, ic::EXPORT, if w > 480.0 { "Exportar" } else { "" }, Look::Primary).on_hover_text("Ctrl+E").clicked() { app.dialog = Some(Dialog::Export(Default::default())) }
-            if tight {
+            if snug {
                 let b = widgets::icon(ui, ic::DOTS_THREE_VERTICAL, "Más", false);
                 egui::Popup::menu(&b).show(|ui| {
                     widgets::menu_look(ui, 210.0);
                     if widgets::item(ui, ic::SIGNATURE, "Firmar", "", true) { app.dialog = Some(Dialog::Sign(Default::default())) }
                     if widgets::item(ui, ic::FLOPPY_DISK, "Guardar proyecto", "Ctrl+S", true) { self.ask(|app, _| app.save_project(false)) }
+                    if widgets::item(ui, ic::PRINTER, "Imprimir", "Ctrl+P", true) { self.ask(|app, _| app.print()) }
                     if widgets::item(ui, ic::CORNERS_OUT, if self.zen { "Mostrar las barras" } else { "Ver sólo la hoja" }, "F", true) { self.zen = !self.zen }
                 });
                 let organize = self.canvas.mode == Mode::Organize;
-                if widgets::icon(ui, if organize { ic::PENCIL_SIMPLE } else { ic::SQUARES_FOUR }, if organize { "Editar" } else { "Organizar las hojas" }, false).clicked() {
+                if tight && widgets::icon(ui, if organize { ic::PENCIL_SIMPLE } else { ic::SQUARES_FOUR }, if organize { "Editar" } else { "Organizar las hojas" }, false).clicked() {
                     self.canvas.set_mode(if organize { Mode::Edit } else { Mode::Organize }, &self.doc);
                 }
             } else {
                 if (if roomy { widgets::button(ui, ic::SIGNATURE, "Firmar", Look::Soft) } else { widgets::icon(ui, ic::SIGNATURE, "Firmar", false) }).clicked() { app.dialog = Some(Dialog::Sign(Default::default())) }
+                if widgets::icon(ui, ic::PRINTER, "Imprimir (Ctrl+P)", false).clicked() { self.ask(|app, _| app.print()) }
                 if widgets::icon(ui, ic::FLOPPY_DISK, "Guardar proyecto (Ctrl+S)", false).clicked() { self.ask(|app, _| app.save_project(false)) }
                 if widgets::icon(ui, if self.zen { ic::CORNERS_IN } else { ic::CORNERS_OUT }, if self.zen { "Mostrar las barras (F)" } else { "Ver sólo la hoja (F)" }, self.zen).clicked() { self.zen = !self.zen }
             }

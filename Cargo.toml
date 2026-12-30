@@ -1,6 +1,6 @@
 [package]
 name = "pdfcito"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Editor, conversor y firmador de PDFs e imágenes. Local, en Rust puro."
 license = "MIT"

@@ -1,6 +1,6 @@
 //! Ventanas que piden algo: exportar, firmar, numerar, contraseñas y ajustes.
 use super::cito::{Hold, Place, Seat};
-use super::{ask, draw};
+use super::draw;
 use super::stage::{Kind as Does, Show};
 use super::editor::parse_ranges;
 use super::theme::{self, mix, pal};
@@ -348,13 +348,8 @@ fn cert_ui(app: &mut App, ui: &mut Ui, s: &mut ExportState) -> bool {
                     }
                 });
                 if widgets::button(ui, "", "Ya tengo un .p12", Look::Ghost).clicked() {
-                    app.jobs.run(|| {
-                        let f = ask::file(None, |d| d.add_filter("Certificado", &["p12", "pfx"]).pick_file());
-                        Box::new(move |app: &mut App, _: &egui::Context| match (f, &mut app.dialog) {
-                            (Ok(Some(f)), Some(Dialog::Export(s))) => { s.p12 = Some(f); s.new_cert = false; s.p12_pass.clear() }
-                            (Err(e), _) => app.warn(e),
-                            _ => {}
-                        })
+                    app.ask("Elegí tu certificado", None, |d| d.add_filter("Certificado", &["p12", "pfx"]).pick_file(), |app, _, f| {
+                        if let Some(Dialog::Export(s)) = &mut app.dialog { s.p12 = Some(f); s.new_cert = false; s.p12_pass.clear() }
                     });
                 }
             });
@@ -554,21 +549,17 @@ fn sign_ui(app: &mut App, ui: &mut Ui, s: &mut SignState) -> Do {
         SignTab::Photo => {
             widgets::muted(ui, "Firmá en un papel blanco, sacale una foto y elegila. El fondo se borra solo.");
             if widgets::button(ui, ic::CAMERA, "Elegir foto", Look::Soft).clicked() {
-                app.jobs.run(|| {
-                    let f = ask::file(None, |d| d.add_filter("Imágenes", images::EXTS).pick_file()).transpose();
-                    let r = f.map(|f| -> Res<Signature> {
-                        let f = f?;
+                app.ask("Elegí la foto de tu firma", None, |d| {
+                    d.add_filter("Imágenes", images::EXTS).pick_file().map(|f| -> Res<Signature> {
                         let b = std::fs::read(&f).msg("No pude leer la foto")?;
                         let img = cut_out(&images::decode(&b, &import::ext(&f))?).ok_or("No encontré una firma en esa foto")?;
                         let name = free_path(&store::dir(), "firma", "png").file_name().unwrap().to_string_lossy().into_owned();
                         store::write_safe(&store::dir().join(&name), &images::encode(&img, Format::Png, 100)?)?;
                         Ok(Signature::Image { file: name, w: img.width(), h: img.height() })
-                    });
-                    Box::new(move |app: &mut App, _: &egui::Context| match r {
-                        Some(Ok(s)) => { app.set.signatures.insert(0, s); app.save_settings() }
-                        Some(Err(e)) => app.failed(e),
-                        None => {}
                     })
+                }, |app, _, r| match r {
+                    Ok(s) => { app.set.signatures.insert(0, s); app.save_settings() }
+                    Err(e) => app.failed(e),
                 });
             }
         }
@@ -845,7 +836,7 @@ fn settings_ui(app: &mut App, ui: &mut Ui) -> Do {
     widgets::title(ui, "Atajos");
     egui::Grid::new("atajos").num_columns(if wide { 4 } else { 2 }).spacing([16.0, 5.0]).show(ui, |ui| {
         for (i, (k, t)) in [
-            ("Ctrl + O", "Abrir"), ("Ctrl + S", "Guardar proyecto"), ("Ctrl + E", "Exportar"), ("Ctrl + Z / Y", "Deshacer y rehacer"), ("Ctrl + D", "Duplicar"), ("Ctrl + G", "Agrupar"),
+            ("Ctrl + O", "Abrir"), ("Ctrl + S", "Guardar proyecto"), ("Ctrl + E", "Exportar"), ("Ctrl + P", "Imprimir"), ("Ctrl + Z / Y", "Deshacer y rehacer"), ("Ctrl + C / V", "Copiar y pegar"), ("Ctrl + D", "Duplicar"), ("Ctrl + G", "Agrupar"),
             ("Ctrl + rueda", "Acercar y alejar"), ("Ctrl + 0", "Ajustar a la ventana"), ("Espacio", "Arrastrar la vista"), ("F", "Ver sólo la hoja"), ("V  T  P  M", "Elegir, texto, lápiz, marcador"),
             ("R  O  A  L", "Rectángulo, elipse, flecha, línea"), ("X  K  I", "Censurar, recortar, tomar color"), ("Flechas", "Mover; con Mayús, de a 10"),
         ].into_iter().enumerate() {

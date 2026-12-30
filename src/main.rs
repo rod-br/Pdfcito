@@ -12,16 +12,20 @@ use std::rc::Rc;
 fn main() -> ExitCode {
     let up = Rc::new(Cell::new(false));
     let fine = catch_unwind(AssertUnwindSafe(|| open(std::env::args_os().skip(1).map(Into::into).collect(), up.clone())));
-    let why = match fine {
+    match fine {
         Ok(Ok(())) => return ExitCode::SUCCESS,
-        // Sin consola a la vista, un error mudo parece que el programa no hace nada.
-        Ok(Err(e)) if !up.get() => format!(
-            "No pude abrir la ventana.\n\nPdfcito dibuja con la placa de video y necesita OpenGL 2.1 o más nuevo. Suele arreglarse actualizando el controlador de video{}.\n\n{e}",
+        Ok(Err(e)) => eprintln!("{e}"),
+        Err(_) => {}
+    }
+    // Sin consola a la vista, un error mudo parece que el programa no hace nada.
+    ask::alert(&if up.get() {
+        "Pdfcito se cerró por un error.\n\nLo último que hiciste está guardado: abrilo de nuevo y buscalo en «Seguir con…».".into()
+    } else {
+        format!(
+            "No pude abrir la ventana.\n\nPdfcito dibuja con la placa de video y necesita OpenGL 2.1 o más nuevo. Suele arreglarse actualizando el controlador de video{}.",
             if cfg!(windows) { ", o instalando «OpenCL™, OpenGL® and Vulkan® Compatibility Pack» desde Microsoft Store" } else { "" }
-        ),
-        _ => "Pdfcito se cerró por un error.\n\nLo último que hiciste está guardado: abrilo de nuevo y buscalo en «Seguir con…».".into(),
-    };
-    ask::alert(&why);
+        )
+    });
     ExitCode::FAILURE
 }
 
