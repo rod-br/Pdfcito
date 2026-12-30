@@ -331,27 +331,10 @@ impl Canvas {
 
     fn click(&mut self, doc: &mut Doc, tfs: &[Tf], under: Option<usize>, m: Pos2, mods: egui::Modifiers) -> bool {
         let was_typing = self.typing.is_some();
-        // Con la hoja girada, lo nuevo nace derecho para quien mira.
-        let up = |p: &Page| -(p.turns.rem_euclid(4) as f32) * 90.0;
         match (self.tool, under) {
             (Tool::Text, Some(i)) if !was_typing => {
-                let b = tfs[i].back(m);
-                let id = doc.id();
-                let style = self.style.text.clone();
-                let h = style.size * style.line;
-                let p = &mut doc.pages[i];
-                let w = (220.0f32).min(p.shown_size().0 - 20.0);
-                let angle = up(p);
-                let c = b + turn(vec2(w / 2.0, 0.0), angle.to_radians());
-                let e = Element { angle, ..Element::new(id, [c.x - w / 2.0, c.y - h / 2.0, w, h], Kind::Text { text: String::new(), style }) };
-                self.still(p.id, &e);
-                p.elements.push(e);
-                self.typing = Some(Typing::El { page: p.id, id });
-                self.typing_focus = true;
-                self.tool = Tool::Select;
-                let page = p.id;
-                self.select(page, vec![Sel::El(id)]);
-                true
+                let w = 220.0f32.min(doc.pages[i].shown_size().0 - 20.0);
+                self.write(doc, i, tfs[i].back(m), w)
             }
             (Tool::Stamp, Some(i)) => {
                 self.tool = Tool::Select;
@@ -391,6 +374,25 @@ impl Canvas {
             }
             _ => false,
         }
+    }
+
+    /// Un cuadro de texto nuevo, listo para escribir. `at` es el principio del primer renglón.
+    fn write(&mut self, doc: &mut Doc, i: usize, at: Vec2, w: f32) -> bool {
+        let id = doc.id();
+        let style = self.style.text.clone();
+        let h = style.size * style.line;
+        let p = &mut doc.pages[i];
+        let angle = up(p);
+        let c = at + turn(vec2(w / 2.0, 0.0), angle.to_radians());
+        let e = Element { angle, ..Element::new(id, [c.x - w / 2.0, c.y - h / 2.0, w, h], Kind::Text { text: String::new(), style }) };
+        self.still(p.id, &e);
+        p.elements.push(e);
+        self.typing = Some(Typing::El { page: p.id, id });
+        self.typing_focus = true;
+        self.tool = Tool::Select;
+        let page = p.id;
+        self.select(page, vec![Sel::El(id)]);
+        true
     }
 
     /// Empieza un gesto con el botón apretado.
@@ -437,7 +439,8 @@ impl Canvas {
                 copied
             }
             Tool::Eraser => { self.drag = Some(Drag::Erase { page, last: b }); self.erase(&mut doc.pages[i], b, b) }
-            Tool::Stamp | Tool::Text | Tool::Hand => false,
+            Tool::Stamp | Tool::Hand => false,
+            Tool::Text if self.typing.is_some() => false,
             _ => { self.drag = Some(Drag::Draw { page, pts: vec![b.into()] }); false }
         }
     }
@@ -602,6 +605,14 @@ impl Canvas {
         let id = doc.id();
         let e = match self.tool {
             Tool::Pen => return self.stroke(doc, i, id, pts),
+            Tool::Text => {
+                // El ancho es el que se marcó, mirando la hoja como se ve.
+                let p = &doc.pages[i];
+                let (w, h) = if p.turns.rem_euclid(2) == 1 { (r[3], r[2]) } else { (r[2], r[3]) };
+                let row = self.style.text.size * self.style.text.line;
+                let at = middle(r) + turn(vec2(-w / 2.0, (row - h) / 2.0), up(p).to_radians());
+                return self.write(doc, i, at, w.max(self.style.text.size * 2.0));
+            }
             Tool::Marker => {
                 // Si hay renglones debajo, se resaltan ellos y no el rectángulo suelto.
                 let color = self.style.marker;
@@ -937,6 +948,8 @@ impl Canvas {
     }
 }
 
+/// Con la hoja girada, lo nuevo nace derecho para quien mira.
+fn up(p: &Page) -> f32 { -(p.turns.rem_euclid(4) as f32) * 90.0 }
 /// Deja una cosa en `rect` con ese giro. `k` es cuánto creció, para el tamaño de la letra.
 fn put_item(p: &mut Page, it: &Item, rect: [f32; 4], angle: f32, k: f32) {
     let xf = p.xf;

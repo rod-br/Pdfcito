@@ -3413,6 +3413,7 @@ version = "0.1.0"
 dependencies = [
  "avif-decode",
  "calamine",
+ "chrono",
  "cms 0.2.3",
  "dirs",
  "eframe",

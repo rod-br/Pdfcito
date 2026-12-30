@@ -5,11 +5,14 @@ mod past;
 mod props;
 
 use super::canvas::{Canvas, Mode, Sel, Tool, Typing};
+use super::cito::{self, Act, Place, Seat};
 use super::dialogs::Dialog;
+use super::draw::Tf;
 use super::jobs::{Renderer, Then};
-use super::theme::{self, mix, pal};
+use super::moves::Flight;
+use super::theme::{self, Fonts, mix, pal};
 use super::widgets::{self, Dropper, Float, Look, Room, appear, spring};
-use crate::app::{App, Intent};
+use crate::app::{App, Intent, Screen};
 use crate::core::content::ObjKind;
 use crate::core::export;
 use crate::core::fonts as docfonts;
@@ -17,7 +20,7 @@ use crate::core::images;
 use crate::core::model::*;
 use crate::core::store;
 use cmd::Cmd;
-use eframe::egui::{self, Align2, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use eframe::egui::{self, Align2, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use egui_phosphor::regular as ic;
 use past::{Label, State, shape_glyph};
 use std::path::PathBuf;
@@ -60,6 +63,8 @@ pub struct Editor {
     is_text: bool,
     last_shape: ShapeKind,
     list: layers::List,
+    /// Este editor y no otro: `recent` cambia con la primera edición.
+    uid: String,
     /// Lo que necesita a la aplicación entera: se hace al terminar el cuadro.
     queue: Vec<Then>,
     tab: Tab,
@@ -68,6 +73,10 @@ pub struct Editor {
     open: bool,
     /// Sólo la hoja, sin barras.
     zen: bool,
+    /// Cómo le cayó a Cito lo último que pasó.
+    mood: Option<Act>,
+    /// La barra flotante de más abajo, donde se puede parar.
+    shelf: Rect,
 }
 
 /// Quién pide el color cuando el cuentagotas se usa desde la barra.
@@ -76,6 +85,12 @@ fn dropper_id() -> Id {
 }
 fn fresh_id() -> String {
     format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()))
+}
+/// Las cuatro puntas de una hoja como se la ve: derecha, aunque esté girada.
+fn straight(tf: Tf, p: &Page) -> [Pos2; 4] {
+    let (w, h) = p.shown_size();
+    let r = Rect::from_center_size(tf.c, vec2(w, h) * tf.k);
+    [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
 }
 /// Un archivo abierto y sin tocar ocupa siempre el mismo lugar en recientes, por más veces que se abra.
 pub fn opened_id(files: &[PathBuf]) -> String {
@@ -93,7 +108,7 @@ impl Editor {
         Self {
             snap: Arc::new(doc.clone()), base: state(&doc), doc, canvas: Canvas::default(), recent: recent.unwrap_or_else(fresh_id), path: None, replaces: None,
             render: Renderer::new(ctx), undo: vec![], redo: vec![], cut: false, seen_steps: 0, dirty: false, unsaved: None, font_filter: String::new(), special: None,
-            is_text: false, last_shape: ShapeKind::Rect, list: Default::default(), queue: vec![], tab: Tab::Layers, low: Tab::Layers, open: false, zen: false,
+            is_text: false, last_shape: ShapeKind::Rect, list: Default::default(), uid: fresh_id(), queue: vec![], tab: Tab::Layers, low: Tab::Layers, open: false, zen: false, mood: None, shelf: Rect::NOTHING,
         }
     }
     /// El estado actual pasa a ser el punto de partida: no se puede deshacer más atrás.
@@ -112,6 +127,7 @@ impl Editor {
         let now = state(&self.doc);
         if now == self.base { return }
         let label = past::describe(&self.base, &now);
+        self.mood = cito::mood(label.glyph);
         self.undo.push((std::mem::replace(&mut self.base, now), label));
         if self.undo.len() > 200 { self.undo.remove(0); self.cut = true }
         self.redo.clear();
@@ -136,12 +152,14 @@ impl Editor {
         if let Some((s, l)) = self.undo.pop() {
             self.redo.push((state(&self.doc), l));
             self.restore(s);
+            self.mood = Some(Act::Rewind(-1));
         }
     }
     pub fn redo(&mut self) {
         if let Some((s, l)) = self.redo.pop() {
             self.undo.push((state(&self.doc), l));
             self.restore(s);
+            self.mood = Some(Act::Rewind(1));
         }
     }
     pub fn mark_for_autosave(&mut self) {
@@ -377,6 +395,19 @@ impl Editor {
         if t != Tool::Select { self.canvas.clear() }
     }
 
+    /// La primera hoja, tal como está en la mesa, para llevársela al inicio.
+    pub fn leave(&self) -> Option<Flight> {
+        if theme::calm() || self.canvas.current != 0 { return None }
+        let p = self.doc.pages.first()?;
+        Some(Flight::new(self.recent.clone(), None, straight(self.canvas.place(p)?, p), true))
+    }
+    /// La primera hoja con todo su detalle, en cualquier lugar.
+    pub fn draw_first(&self, q: &egui::Painter, c: Pos2, w: f32, ang: f32, a: f32, fonts: &mut Fonts) {
+        let Some(p) = self.doc.pages.first() else { return };
+        let tf = Tf { c, size: p.size, k: w / p.shown_size().0, ang: p.turns as f32 * std::f32::consts::FRAC_PI_2 + ang };
+        self.canvas.sheet(q, p, tf, 1, self.doc.pages.len(), a, fonts, true, q.ctx().input(|i| i.time));
+    }
+
     pub fn show(app: &mut App, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let Some(mut held) = app.ed.take() else { return };
@@ -389,12 +420,21 @@ impl Editor {
         ed.is_text = ed.canvas.page_of(&ed.doc).zip(ed.canvas.only()).is_some_and(|(i, s)| ed.canvas.is_line(&ed.doc.pages[i], s));
 
         let l = ed.layout(app, ui);
+        ed.canvas.catch = app.cito.catch();
         let snap = ed.snap.clone();
         let changed = ui.float(egui::UiBuilder::new().max_rect(l.desk), |ui| {
             let Editor { canvas, doc, render, .. } = &mut *ed;
             canvas.show(ui, l.view, doc, &snap, render, &mut app.fonts)
         });
         if changed { ed.touch() }
+        // La hoja que viene de «recientes» se apoya justo donde va la verdadera.
+        ed.canvas.veil = app.flight.as_mut().filter(|f| !f.back && f.id == ed.recent).and_then(|f| {
+            let p = ed.doc.pages.first()?;
+            let mut q = ui.painter().with_clip_rect(l.desk);
+            q.set_opacity(1.0);
+            Some((p.id, f.land(&q, straight(ed.canvas.place(p)?, p), ed.canvas.sharp(p))?))
+        });
+        if ed.canvas.veil.is_none() { app.flight = None }
         if let Some(r) = ed.canvas.resp.clone() { r.context_menu(|ui| ed.menu(ui)); }
         let tried = (ed.canvas.trial.take().is_some(), ed.canvas.extra.take().is_some(), ed.canvas.point.take());
         if ed.canvas.mode == Mode::Edit {
@@ -403,7 +443,7 @@ impl Editor {
         } else {
             ed.organize_bar(app, ui, &l);
         }
-        ed.nav(ui, &l);
+        ed.nav(app.set.buddy, ui, &l);
         ed.panels(app, ui, &l);
         ed.top_bar(app, ui, &l);
         // Lo que se está mirando desde un panel se ve en la hoja recién en el próximo cuadro.
@@ -411,6 +451,14 @@ impl Editor {
         let down = ctx.input(|i| i.pointer.any_down());
         if ed.dirty && !down && !ed.canvas.busy() && !ctx.egui_wants_keyboard_input() { ed.commit() }
         let queue = std::mem::take(&mut ed.queue);
+        // Cito anda por el borde de abajo; donde hay una barra flotando, se sienta arriba.
+        let size = if l.room == Room::Small { 66.0 } else { 92.0 };
+        let shelf = if l.room == Room::Small && ed.canvas.mode == Mode::Edit { l.dock } else { ed.shelf };
+        app.cito.sit(Seat {
+            place: Place::Desk, feet: l.desk.right_bottom(), size, walk: Some(egui::Rangef::new(l.desk.left() + size * 0.6, l.desk.right() - size * 0.74)),
+            shelf: (l.show > 0.9).then_some(shelf), room: l.desk,
+        });
+        if let Some(a) = ed.mood.take() { app.cito.react(a) }
         app.ed = Some(held);
         for f in queue { f(app, &ctx) }
         ctx.request_repaint_after_secs(0.8);
@@ -470,7 +518,7 @@ impl Editor {
         ui.interact(r, Id::unique("barra-tapa"), Sense::click());
         let w = r.width();
         // De más a menos lugar: primero se van los nombres de los botones y después los botones van al menú.
-        let (roomy, tight) = (w > 900.0, w < 620.0);
+        let (roomy, tight) = (w > 900.0, l.room == Room::Small);
         let inner = r.shrink2(vec2(if tight { 8.0 } else { 14.0 }, 0.0));
         let right = ui.float(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = if tight { 2.0 } else { 8.0 };
@@ -504,7 +552,9 @@ impl Editor {
         let end = if tight { right } else { seg.left() };
         ui.float(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = if tight { 2.0 } else { 6.0 };
-            let long = (end - inner.left() - 90.0).clamp(60.0, 280.0);
+            // Sin la columna de la izquierda, la vuelta al inicio va acá.
+            if l.room == Room::Small && widgets::icon(ui, ic::HOUSE, "Inicio", false).clicked() { self.ask(|app, _| app.screen = Screen::Home) }
+            let long = (end - ui.cursor().left() - 90.0).clamp(60.0, 280.0);
             let name = egui::TextEdit::singleline(&mut self.doc.name).font(theme::display(17.0)).frame(egui::Frame::NONE).desired_width(long).min_size(vec2(0.0, 34.0)).align(Align2::LEFT_CENTER).clip_text(true);
             let resp = ui.add(name).on_hover_text("Cambiar el nombre");
             if resp.changed() { self.dirty = true }
@@ -539,7 +589,7 @@ impl Editor {
             Some((Knob::Tool(Tool::Crop), ic::CROP, "Recortar la hoja", "K")),
         ];
         let active = match self.canvas.tool { Tool::Shape(_) => Knob::Shape, Tool::Stamp => Knob::Image, t => Knob::Tool(t) };
-        let a = appear(ui.ctx(), Id::unique(("dock", &self.recent)), 0.1, 0.5);
+        let a = appear(ui.ctx(), Id::unique(("dock", &self.uid)), 0.1, 0.5);
         let slide = if flat { vec2(0.0, (1.0 - a) * 70.0) } else { vec2(-(1.0 - a) * 70.0, 0.0) };
         let r = l.dock.translate(slide);
         if l.show < 0.02 { return }
@@ -765,13 +815,15 @@ impl Editor {
     }
 
     /// Página actual y zoom.
-    fn nav(&mut self, ui: &mut Ui, l: &Lay) {
+    fn nav(&mut self, buddy: bool, ui: &mut Ui, l: &Lay) {
         let p = pal();
         let n = self.doc.pages.len();
         let y = l.view.bottom() - if l.room == Room::Small { 24.0 } else { 30.0 } + (1.0 - l.show) * 70.0;
         if l.show < 0.02 { return }
-        let b = Rect::from_center_size(pos2(l.view.center().x, y), vec2(290.0, 38.0));
-        pill(ui, "nav", b, 0.0, |ui| {
+        // En una ventana angosta se corre un poco: a la derecha está sentado Cito.
+        let x = if buddy && l.room == Room::Small { l.view.center().x.min(l.desk.right() - 84.0 - 138.0) } else { l.view.center().x };
+        let b = Rect::from_center_size(pos2(x, y), vec2(290.0, 38.0));
+        self.shelf = pill(ui, "nav", b, 0.0, |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             let i = self.canvas.current;
             ui.add_enabled_ui(i > 0, |ui| if widgets::icon_sized(ui, ic::CARET_UP, "Página anterior", false, 28.0).clicked() { self.canvas.focus(&self.doc, i - 1) });
@@ -833,7 +885,9 @@ impl Editor {
                 ui.set_clip_rect(clip);
                 back(ui, l.side);
                 if !flat { ui.painter().vline(l.side.left() + 0.5, l.side.y_range(), Stroke::new(1.0, p.line)); }
-                self.tab_body(app, ui, l.side, self.tab);
+                // Las propiedades y las capas traen su encabezado; la lista de pasos, no.
+                let gap = if self.tab == Tab::Past { 8.0 } else { 0.0 };
+                self.tab_body(app, ui, Rect::from_min_max(l.side.min + vec2(0.0, gap), l.side.max), self.tab);
             });
         }
         let s = l.strip;
@@ -913,7 +967,7 @@ fn surface(ui: &Ui, r: Rect, radius: f32) {
     ui.painter().rect_stroke(r, radius, Stroke::new(1.0, p.line), StrokeKind::Inside);
 }
 /// Barra flotante con botones centrados. `radius` 0 la hace pastilla.
-fn pill(ui: &mut Ui, name: &str, r: Rect, radius: f32, add: impl FnOnce(&mut Ui)) {
+fn pill(ui: &mut Ui, name: &str, r: Rect, radius: f32, add: impl FnOnce(&mut Ui)) -> Rect {
     let id = Id::unique(("pill", name));
     // Se ajusta a lo que tiene adentro, medido en el cuadro anterior.
     let w: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(r.width() - 24.0);
@@ -929,6 +983,7 @@ fn pill(ui: &mut Ui, name: &str, r: Rect, radius: f32, add: impl FnOnce(&mut Ui)
         ui.data_mut(|d| d.insert_temp(id, got));
         ui.ctx().request_repaint();
     }
+    r
 }
 
 /// `[0,1,2,4]` → `1-3, 5`

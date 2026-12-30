@@ -51,7 +51,7 @@ pub fn pdf(name: String, bytes: Vec<u8>, password: Option<&str>) -> Res<Source> 
             d.save_to(&mut out).msg("No pude descifrar el PDF")?;
             Ok(Source::new(name, out))
         }
-        Err(e) if !bytes_mention_encrypt(&bytes) => Err(format!("El PDF está dañado: {e}")),
+        Err(e) if !bytes_mention_encrypt(&bytes) => Err(e).unread("No pude leer el PDF"),
         _ => {
             let pw = password.ok_or("password")?;
             let mut d = lopdf::Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password(pw)).map_err(|_| "password")?;

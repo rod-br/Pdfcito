@@ -516,7 +516,7 @@ impl PageContent {
     pub fn load(doc: &Document, index: usize) -> Res<PageContent> {
         let page = page_id(doc, index)?;
         let geom = geom(doc, page);
-        let ops = Content::decode(&doc.get_page_content(page)).msg("Contenido ilegible")?.operations;
+        let ops = Content::decode(&doc.get_page_content(page)).unread("No pude leer el contenido de la hoja")?.operations;
         let mut resources = flat_resources(doc, inherited(doc, page, b"Resources"));
         let ops = inline_forms(doc, ops, &mut resources, &mut 0, 0);
         let mut pc = PageContent {

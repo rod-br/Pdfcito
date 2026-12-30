@@ -32,6 +32,11 @@ impl Jobs {
             ctx.request_repaint();
         });
     }
+    /// Buzón para quien avisa por su cuenta, como la captura de la ventana.
+    pub fn post(&self) -> impl Fn(Then) + Send + 'static {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        move |t| { let _ = tx.send(t); ctx.request_repaint() }
+    }
     pub fn done(&self) -> Vec<Then> {
         self.rx.try_iter().collect()
     }

@@ -9,7 +9,7 @@ fn main() -> eframe::Result {
             .with_title("Pdfcito")
             .with_app_id("pdfcito")
             .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([860.0, 560.0])
+            .with_min_inner_size([380.0, 480.0])
             .with_drag_and_drop(true)
             .with_icon(icon),
         ..Default::default()

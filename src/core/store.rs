@@ -17,7 +17,8 @@ pub fn dir() -> PathBuf {
 pub fn write_safe(path: &Path, bytes: &[u8]) -> Res<()> {
     let what = format!("No pude guardar «{}»", path.display());
     let mut name = path.file_name().ok_or(what.clone())?.to_os_string();
-    name.push(".parcial");
+    // Cada copia abierta del programa usa el suyo.
+    name.push(format!(".{}.parcial", std::process::id()));
     let tmp = path.with_file_name(name);
     let mut f = std::fs::File::create(&tmp).msg(&what)?;
     f.write_all(bytes).and_then(|_| f.sync_all()).msg(&what)?;
@@ -45,15 +46,15 @@ pub fn pack(doc: &Doc) -> Res<Vec<u8>> {
 }
 
 pub fn unpack(bytes: &[u8]) -> Res<Doc> {
-    let what = "El proyecto está dañado";
-    let mut z = zip::ZipArchive::new(Cursor::new(bytes)).msg(what)?;
+    let what = "No pude abrir el proyecto";
+    let mut z = zip::ZipArchive::new(Cursor::new(bytes)).unread(what)?;
     let mut read = |n: &str| -> Res<Vec<u8>> {
         let mut v = vec![];
-        z.by_name(n).msg(what)?.take(2 << 30).read_to_end(&mut v).msg(what)?;
+        z.by_name(n).unread(what)?.take(2 << 30).read_to_end(&mut v).unread(what)?;
         Ok(v)
     };
     let json = read("proyecto.json")?;
-    let mut d: Doc = serde_json::from_slice(&json).msg(what)?;
+    let mut d: Doc = serde_json::from_slice(&json).unread(what)?;
     // Los proyectos de antes no guardaban las capas que trae el PDF.
     let old = !json.windows(9).any(|w| w == b"\"native\":");
     let ids: Vec<u32> = d.sources.keys().copied().collect();
@@ -126,12 +127,20 @@ pub struct Settings {
     /// Ancho del panel del editor y qué parte ocupan las propiedades.
     pub panel: f32,
     pub split: f32,
-    /// Pdfcito acompaña mientras se edita.
+    /// Cito acompaña mientras se trabaja.
     pub buddy: bool,
+    /// Escenas a pantalla completa mientras se exporta o se convierte.
+    pub scenes: bool,
+    /// Cuánto comenta: 0 nada, 1 cada tanto, 2 seguido.
+    pub talk: u8,
+    /// Dónde se sienta, de izquierda (0) a derecha (1).
+    pub buddy_x: f32,
+    /// Consejos que ya dio, un bit por cada uno. El último es el saludo.
+    pub told: u64,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: false, recents: vec![], signatures: vec![], last_dir: None, calm: false, panel: 292.0, split: 0.5, buddy: true }
+        Self { dark: false, recents: vec![], signatures: vec![], last_dir: None, calm: false, panel: 292.0, split: 0.5, buddy: true, scenes: true, talk: 1, buddy_x: 1.0, told: 0 }
     }
 }
 

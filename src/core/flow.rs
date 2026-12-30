@@ -511,7 +511,7 @@ fn csv(s: &str, sep: Option<char>) -> Vec<Vec<String>> {
 
 fn sheet(bytes: &[u8]) -> Res<Vec<Block>> {
     use calamine::Reader;
-    let mut wb = calamine::open_workbook_auto_from_rs(Cursor::new(bytes.to_vec())).msg("No pude leer la planilla")?;
+    let mut wb = calamine::open_workbook_auto_from_rs(Cursor::new(bytes.to_vec())).unread("No pude leer el archivo")?;
     let names = wb.sheet_names();
     let mut out = vec![];
     for n in &names {
@@ -543,7 +543,7 @@ fn walk(xml: &[u8], mut on: impl FnMut(Node)) -> Res<()> {
     r.config_mut().check_end_names = false;
     let mut buf = vec![];
     loop {
-        match r.read_event_into(&mut buf).msg("XML dañado")? {
+        match r.read_event_into(&mut buf).unread("No pude leer el documento")? {
             Event::Start(e) => on(Node::Open(e.name().as_ref(), &e)),
             Event::Empty(e) => {
                 let n = e.name().as_ref().to_string();
@@ -566,7 +566,7 @@ enum Node<'a> {
 }
 
 fn docx(bytes: &[u8]) -> Res<Vec<Block>> {
-    let mut z = zip::ZipArchive::new(Cursor::new(bytes)).msg("No pude leer el Word")?;
+    let mut z = zip::ZipArchive::new(Cursor::new(bytes)).unread("No pude leer el Word")?;
     let xml = zip_read(&mut z, "word/document.xml").ok_or("El Word no tiene contenido")?;
     let mut rels = HashMap::new();
     if let Some(r) = zip_read(&mut z, "word/_rels/document.xml.rels") {
@@ -641,7 +641,7 @@ fn docx(bytes: &[u8]) -> Res<Vec<Block>> {
 }
 
 fn odt(bytes: &[u8]) -> Res<Vec<Block>> {
-    let mut z = zip::ZipArchive::new(Cursor::new(bytes)).msg("No pude leer el documento")?;
+    let mut z = zip::ZipArchive::new(Cursor::new(bytes)).unread("No pude leer el documento")?;
     let xml = zip_read(&mut z, "content.xml").ok_or("El documento no tiene contenido")?;
     let mut styles: HashMap<String, (bool, bool)> = HashMap::new();
     let mut style = String::new();

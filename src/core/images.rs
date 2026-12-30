@@ -56,13 +56,13 @@ fn brand(b: &[u8]) -> Option<&[u8]> {
 
 /// Abre una imagen de cualquier formato soportado, ya enderezada según su EXIF.
 pub fn decode(bytes: &[u8], ext: &str) -> Res<DynamicImage> {
-    const WHAT: &str = "No pude leer la imagen";
+    const WHAT: &str = "No pude leer el archivo";
     if let Some(b) = brand(bytes) {
         return if matches!(b, b"avif" | b"avis") { decode_avif(bytes) } else { decode_heic(bytes) };
     }
     if bytes.starts_with(&[0xFF, 0x0A]) || bytes.starts_with(b"\0\0\0\x0CJXL ") {
-        let d = jxl_oxide::integration::JxlDecoder::new(Cursor::new(bytes)).msg(WHAT)?;
-        return DynamicImage::from_decoder(d).msg(WHAT);
+        let d = jxl_oxide::integration::JxlDecoder::new(Cursor::new(bytes)).unread(WHAT)?;
+        return DynamicImage::from_decoder(d).unread(WHAT);
     }
     if matches!(ext, "svg" | "svgz") {
         return decode_svg(bytes);
@@ -71,23 +71,27 @@ pub fn decode(bytes: &[u8], ext: &str) -> Res<DynamicImage> {
     if r.format().is_none() {
         r.set_format(ImageFormat::from_extension(ext).ok_or(format!("{WHAT}: formato desconocido"))?);
     }
-    let mut d = r.into_decoder().msg(WHAT)?;
+    // Un panorama o un escaneo grande pasa de largo el tope de fábrica.
+    let mut room = image::Limits::default();
+    room.max_alloc = Some(2 << 30);
+    r.limits(room);
+    let mut d = r.into_decoder().unread(WHAT)?;
     let o = d.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(d).msg(WHAT)?;
+    let mut img = DynamicImage::from_decoder(d).unread(WHAT)?;
     img.apply_orientation(o);
     Ok(img)
 }
 
 fn decode_heic(bytes: &[u8]) -> Res<DynamicImage> {
     use heic_rs::{DecodeOptions, PixelLayout};
-    let i = heic_rs::decode(bytes, &DecodeOptions::default().with_layout(PixelLayout::Rgba8)).msg("No pude leer el HEIC")?;
+    let i = heic_rs::decode(bytes, &DecodeOptions::default().with_layout(PixelLayout::Rgba8)).unread("No pude leer el HEIC")?;
     let img = RgbaImage::from_raw(i.width, i.height, i.data).ok_or("HEIC con tamaño inválido")?;
     Ok(opaque_to_rgb(img.into()))
 }
 
 fn decode_avif(bytes: &[u8]) -> Res<DynamicImage> {
     use avif_decode::Image as A;
-    let i = avif_decode::Decoder::from_avif(bytes).and_then(|d| d.to_image()).msg("No pude leer el AVIF")?;
+    let i = avif_decode::Decoder::from_avif(bytes).and_then(|d| d.to_image()).unread("No pude leer el AVIF")?;
     let hi = |v: u16| (v >> 8) as u8;
     let (w, h, px): (usize, usize, Vec<u8>) = match i {
         A::Rgb8(i) => (i.width(), i.height(), i.pixels().flat_map(|p| [p.r, p.g, p.b, 255]).collect()),
@@ -105,7 +109,7 @@ fn decode_svg(bytes: &[u8]) -> Res<DynamicImage> {
     use resvg::{tiny_skia, usvg};
     let fonts = usvg::FontdbResolver::new(|| super::fonts::SYSTEM.clone());
     let from = usvg::Resolvers { font: &fonts, ..Default::default() };
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &from).msg("No pude leer el SVG")?;
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &from).unread("No pude leer el SVG")?;
     let s = tree.size();
     let k = (2400.0 / s.width().max(s.height())).max(1.0);
     let (w, h) = ((s.width() * k).ceil() as u32, (s.height() * k).ceil() as u32);

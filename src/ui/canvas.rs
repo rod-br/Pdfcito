@@ -5,7 +5,9 @@ mod typing;
 use super::blend;
 use super::draw::{Art, Brush, Tf, crisp, hull, ink, mesh, middle, unite};
 use super::fx::{self, back, lerp};
+use super::ink::{Frame, Pen};
 use super::jobs::{Got, Key, Renderer, Want};
+use super::props;
 use super::theme::{self, Fonts, mix, pal};
 use super::widgets::{dt, ease, rgb, step};
 use crate::core::Res;
@@ -55,6 +57,7 @@ enum Drag {
 }
 
 /// Estado animado de una hoja.
+#[derive(Clone, Copy)]
 struct View {
     x: (f32, f32),
     y: (f32, f32),
@@ -91,9 +94,15 @@ struct Motion {
 /// Capa que se va.
 struct Gone {
     page: u64,
-    el: Element,
+    /// Un objeto original se funde con la hoja: de él sólo queda el polvo.
+    el: Option<Element>,
+    rect: [f32; 4],
+    angle: f32,
     born: f64,
     dust: bool,
+}
+impl Gone {
+    fn new(page: u64, el: Element, born: f64, dust: bool) -> Self { Self { page, rect: el.rect, angle: el.angle, el: Some(el), born, dust } }
 }
 
 /// Objetos originales que se dibujan sueltos sobre la hoja sin ellos.
@@ -140,8 +149,10 @@ pub struct Canvas {
     pub trial: Option<(u64, Blend)>,
     /// Capa de más que se está probando arriba de una hoja.
     pub extra: Option<(u64, Element)>,
-    /// Boca que se come las hojas borradas.
-    pub mouth: Option<Pos2>,
+    /// Dónde ataja Cito lo que se borra, y el tamaño del bollo cuando llega.
+    pub catch: Option<(Pos2, f32)>,
+    /// Hoja que todavía viene volando, y cuánto se la ve acá.
+    pub veil: Option<(u64, f32)>,
     pub resp: Option<egui::Response>,
     pub art: Art,
     pos: Vec2,
@@ -192,7 +203,7 @@ impl Default for Canvas {
             tool: Tool::Select,
             style: ToolStyle { color: [220, 45, 32], width: 2.5, marker: [255, 214, 64], fill: None, eraser: 14.0, text: TextStyle::default() },
             stamp: None, on: 0, sel: vec![], enter: 0, picked: BTreeSet::new(), typing: None, crop: None, current: 0, contents: HashMap::new(),
-            zoom: 1.0, zoom_to: 1.0, point: None, trial: None, extra: None, mouth: None, resp: None, art: Art::default(), pos: Vec2::ZERO, to: Vec2::ZERO, views: HashMap::new(),
+            zoom: 1.0, zoom_to: 1.0, point: None, trial: None, extra: None, catch: None, veil: None, resp: None, art: Art::default(), pos: Vec2::ZERO, to: Vec2::ZERO, views: HashMap::new(),
             tex: HashMap::new(), holes: vec![], bad: HashSet::new(), lift: None, errors: HashMap::new(), ghosts: vec![], drag: None, anchor: None, rect: Rect::NOTHING,
             view: Rect::NOTHING, fit: true, auto: true, typing_focus: false, clock: 0.0, wave: -9.0, last: None, known: HashSet::new(), seen: HashMap::new(),
             motions: HashMap::new(), gone: vec![], guides: vec![], hint: None, hover: None, halo: None, pop: (0, 0.0), ink: None,
@@ -231,6 +242,14 @@ impl Canvas {
     }
     pub fn busy(&self) -> bool {
         self.drag.is_some() || self.typing.is_some()
+    }
+    /// Hay algo agarrado con el mouse.
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+    /// El trazo de lápiz que se está haciendo.
+    pub fn drawn(&self) -> Option<&[[f32; 2]]> {
+        match &self.drag { Some(Drag::Draw { pts, .. }) if self.tool == Tool::Pen => Some(pts), _ => None }
     }
     pub fn set_mode(&mut self, m: Mode, doc: &Doc) {
         if self.mode == m { return }
@@ -357,9 +376,17 @@ impl Canvas {
             let v = self.views.remove(&id).unwrap();
             let Some((n, page)) = self.last.as_ref().and_then(|d| d.pages.iter().position(|p| p.id == id).map(|n| (n, d.pages[n].clone()))) else { continue };
             let tf = self.tf_of(&v, page.size);
-            if self.rect.expand(200.0).contains(tf.c) && !theme::calm() { self.ghosts.push(Ghost { page, n: n + 1, tf, born: now }) }
+            let wait = self.ghosts.iter().filter(|g| now - g.born < 0.05).count().min(8) as f64 * 0.04;
+            if self.rect.expand(200.0).contains(tf.c) && !theme::calm() { self.ghosts.push(Ghost { page, n: n + 1, tf, born: now + wait }) }
         }
 
+        // Una copia se despega de la hoja de la que salió.
+        let twins: HashMap<u64, u64> = if self.views.is_empty() || theme::calm() { HashMap::new() } else {
+            doc.pages.iter().filter(|p| !self.views.contains_key(&p.id) && (p.kind != PageKind::Blank || !p.elements.is_empty())).filter_map(|p| {
+                let h = page_hash(p, doc);
+                doc.pages.iter().find(|o| self.views.contains_key(&o.id) && o.elements.len() == p.elements.len() && page_hash(o, doc) == h).map(|o| (p.id, o.id))
+            }).collect()
+        };
         // Resortes de cada hoja.
         let hold = match &self.drag { Some(Drag::Pages { at, .. }) => Some((&self.picked, *at)), _ => None };
         let targets = self.targets(doc, hold);
@@ -371,9 +398,17 @@ impl Canvas {
             let (mut c, mut k) = targets[i];
             let (mut speed, mut lean) = (13.0, 0.0);
             let fresh = !self.views.contains_key(&p.id);
-            let v = self.views.entry(p.id).or_insert(View {
-                x: (c.x, 0.0), y: (c.y + 30.0, 0.0), k: (k * 0.86, 0.0), ang: (p.turns as f32, 0.0), a: (0.0, 0.0), base: (!p.base.hidden as u8 as f32, 0.0), lean: (0.0, 0.0),
+            let from = twins.get(&p.id).and_then(|o| {
+                // Ya se sabe cómo se ve: no hace falta esperar a que se dibuje de nuevo.
+                if let Some(t) = self.tex.get(o) {
+                    let t = Tex { key: Key { page: p.id, ..t.key.clone() }, now: t.now.clone(), old: None, born: -1.0, seen: t.seen };
+                    self.tex.insert(p.id, t);
+                }
+                self.views.get(o).map(|o| View { k: (o.k.0 * 1.04, 0.0), lean: (0.05, 0.0), ..*o })
             });
+            let v = self.views.entry(p.id).or_insert(from.unwrap_or(View {
+                x: (c.x, 0.0), y: (c.y + 30.0, 0.0), k: (k * 0.86, 0.0), ang: (p.turns as f32, 0.0), a: (0.0, 0.0), base: (!p.base.hidden as u8 as f32, 0.0), lean: (0.0, 0.0),
+            }));
             if let (Some(Drag::Pages { grab, .. }), Some(m), true) = (&self.drag, pointer, self.picked.contains(&p.id)) {
                 c = (m - view.center()) / self.zoom + self.pos - *grab + Vec2::splat(stack * 9.0);
                 k *= 1.06;
@@ -419,8 +454,7 @@ impl Canvas {
         if changed { self.notice(doc, &visible, now) }
         self.plan(doc, now);
 
-        for g in &self.ghosts { self.paint_ghost(ui, g, doc.pages.len(), now, fonts) }
-        self.ghosts.retain(|g| now - g.born < if self.mouth.is_some() { 0.62 } else { 0.28 });
+        if self.catch.is_none() { for g in &self.ghosts { self.paint_ghost(ui, g, doc.pages.len(), now, fonts) } }
         // Lo arrastrado va arriba de todo.
         let dragging = matches!(self.drag, Some(Drag::Pages { .. }));
         let mut draw_order = visible.clone();
@@ -431,7 +465,10 @@ impl Canvas {
             let Some(p) = doc.pages.get(i) else { continue };
             self.paint_page(ui, p, tfs[i], i, total, fonts, moving, now);
         }
-        self.gone.retain(|g| now - g.born < 0.5);
+        // Hecha un bollo, vuela por arriba de las demás.
+        if self.catch.is_some() { for g in &self.ghosts { self.paint_ghost(ui, g, doc.pages.len(), now, fonts) } }
+        self.ghosts.retain(|g| now - g.born < if self.catch.is_some() { FLY } else { 0.28 });
+        self.gone.retain(|g| now - g.born < FLY);
         self.motions.retain(|_, m| now - m.born < 0.4);
         if !self.gone.is_empty() || !self.motions.is_empty() || !self.ghosts.is_empty() { ctx.request_repaint() }
         self.overlay(ui, doc, &tfs, &visible, fonts, now);
@@ -449,6 +486,8 @@ impl Canvas {
             ang: v.ang.0 * std::f32::consts::FRAC_PI_2 + v.lean.0,
         }
     }
+    /// Ya se la ve dibujada, no sólo el papel.
+    pub fn sharp(&self, p: &Page) -> bool { p.kind == PageKind::Blank || self.errors.contains_key(&p.id) || self.tex.get(&p.id).is_some_and(|t| self.clock - t.born > 0.2) }
     /// Dónde se ve una hoja ahora mismo.
     pub fn place(&self, p: &Page) -> Option<Tf> {
         self.views.get(&p.id).map(|v| self.tf_of(v, p.size))
@@ -512,7 +551,7 @@ impl Canvas {
                 match self.seen.get_mut(&e.id) {
                     Some((page, old, lit)) if *page == p.id => {
                         if *lit != on && !direct {
-                            if on { self.motions.insert(e.id, Motion { born: now, from: None }); } else { self.gone.push(Gone { page: p.id, el: old.clone(), born: now, dust: false }) }
+                            if on { self.motions.insert(e.id, Motion { born: now, from: None }); } else { self.gone.push(Gone::new(p.id, old.clone(), now, false)) }
                         }
                         *lit = on;
                         if old != e {
@@ -530,7 +569,14 @@ impl Canvas {
             let left: Vec<u64> = self.seen.iter().filter(|(id, s)| s.0 == p.id && !here.contains(id) && **id < PIECE).map(|(id, _)| *id).collect();
             for id in left {
                 let (page, el, on) = self.seen.remove(&id).unwrap();
-                if on && !direct { self.gone.push(Gone { page, el, born: now, dust: true }) }
+                if on && !direct { self.gone.push(Gone::new(page, el, now, true)) }
+            }
+            // Un objeto original que se borró, y no porque otra capa ocupe su lugar.
+            let Some((old, pc)) = self.last.as_ref().and_then(|d| d.pages.iter().find(|o| o.id == p.id)).zip(self.contents_of(p)) else { continue };
+            if old.elements.len() < p.elements.len() { continue }
+            let left: Vec<_> = p.edits.iter().filter(|e| e.delete && !old.edit(e.obj).is_some_and(|o| o.delete)).take(12).map(|e| (obj_rect(old, pc, e.obj), e.angle)).collect();
+            for (rect, angle) in left {
+                if !self.gone.iter().any(|g| g.page == p.id && g.rect == rect) { self.gone.push(Gone { page: p.id, el: None, rect, angle, born: now, dust: true }) }
             }
         }
     }
@@ -683,7 +729,7 @@ impl Canvas {
     fn paint_page(&self, ui: &Ui, p: &Page, tf: Tf, i: usize, total: usize, fonts: &mut Fonts, moving: bool, now: f64) {
         let c = pal();
         let v = &self.views[&p.id];
-        let alpha = v.a.0.clamp(0.0, 1.0);
+        let alpha = v.a.0.clamp(0.0, 1.0) * self.veil.filter(|v| v.0 == p.id).map_or(1.0, |v| v.1);
         let (w, h) = p.shown_size();
         let up = Rect::from_center_size(tf.c, vec2(w, h) * tf.k);
         let picked = self.mode == Mode::Organize && self.picked.contains(&p.id);
@@ -698,14 +744,15 @@ impl Canvas {
         self.sheet(&ui.painter().with_clip_rect(clip), p, tf, i + 1, total, alpha, fonts, moving, now);
         for g in self.gone.iter().filter(|g| g.page == p.id) {
             let t = (now - g.born) as f32;
-            if t < 0.2 {
+            if let Some(el) = g.el.as_ref().filter(|_| t < 0.2) {
                 let mut b = Brush { art: &self.art, fonts, n: i + 1, total, moving: true };
-                let tf = if g.dust { tf.about(middle(g.el.rect), 1.0 - 0.25 * ease(t / 0.2)) } else { tf };
-                b.layer(&ui.painter().with_clip_rect(clip), tf, &g.el, g.el.mode(), g.el.opacity * (1.0 - t / 0.2) * alpha);
+                let tf = if g.dust { tf.about(middle(el.rect), 1.0 - 0.25 * ease(t / 0.2)) } else { tf };
+                b.layer(&ui.painter().with_clip_rect(clip), tf, el, el.mode(), el.opacity * (1.0 - t / 0.2) * alpha);
             }
-            if g.dust && !matches!(g.el.kind, Kind::Adjust { .. }) {
-                let q = blend::around(&tf.quad(g.el.rect, g.el.angle));
-                fx::puff(ui.painter(), q, t / 0.5, g.el.id as u32);
+            if g.dust && !g.el.as_ref().is_some_and(|e| matches!(e.kind, Kind::Adjust { .. })) {
+                let q = blend::around(&tf.quad(g.rect, g.angle));
+                fx::puff(ui.painter(), q, t / 0.5, (g.rect[0] * 7.0 + g.rect[1] * 13.0) as u32);
+                if let Some(to) = self.catch { crumple(ui.painter(), q.center(), q.size().min_elem().clamp(26.0, 260.0) * 0.45, to, t) }
             }
         }
         if self.mode == Mode::Organize {
@@ -781,21 +828,17 @@ impl Canvas {
         }
     }
 
-    /// Una hoja borrada vuela a la boca de la mascota o, si no está, se achica y se va.
+    /// Una hoja borrada se hace un bollo que ataja Cito o, si no está, se achica y se va.
     fn paint_ghost(&self, ui: &Ui, g: &Ghost, total: usize, now: f64, fonts: &mut Fonts) {
-        let t = (now - g.born) as f32;
-        let (tf, a) = match self.mouth {
-            Some(m) => {
-                let k = fx::smooth((t / 0.6).min(1.0));
-                let arc = vec2(0.0, -(k * std::f32::consts::PI).sin() * 90.0);
-                (Tf { c: g.tf.c.lerp(m, k * k) + arc, k: g.tf.k * lerp(1.0, 0.03, k), ang: g.tf.ang + k * k * 1.4, ..g.tf }, 1.0 - fx::part(t, 0.52, 0.62))
-            }
-            None => {
-                let k = ease((t / 0.28).min(1.0));
-                (Tf { k: g.tf.k * (1.0 - 0.35 * k), ang: g.tf.ang + k * 0.12, ..g.tf }, 1.0 - k)
-            }
+        let t = ((now - g.born) as f32).max(0.0);
+        let k = ease((t / if self.catch.is_some() { 0.16 } else { 0.28 }).min(1.0));
+        let (tf, a) = if self.catch.is_some() {
+            (Tf { k: g.tf.k * (1.0 - 0.5 * k), ang: g.tf.ang + k * 0.3, ..g.tf }, 1.0 - fx::part(t, 0.09, 0.16))
+        } else {
+            (Tf { k: g.tf.k * (1.0 - 0.35 * k), ang: g.tf.ang + k * 0.12, ..g.tf }, 1.0 - k)
         };
-        self.sheet(ui.painter(), &g.page, tf, g.n, total, a.clamp(0.0, 1.0), fonts, true, now);
+        if a > 0.0 { self.sheet(ui.painter(), &g.page, tf, g.n, total, a.clamp(0.0, 1.0), fonts, true, now) }
+        if let Some(to) = self.catch { crumple(ui.painter(), g.tf.c, g.tf.size.0.min(g.tf.size.1) * g.tf.k * 0.32, to, t) }
     }
 
     fn organize(&mut self, ctx: &egui::Context, resp: &egui::Response, doc: &mut Doc, tfs: &[Tf], under: Option<usize>, m: Pos2, mods: egui::Modifiers) -> bool {
@@ -865,6 +908,20 @@ impl Canvas {
         }
         false
     }
+}
+
+/// Lo que tarda algo borrado en llegar a las patas de Cito.
+pub const FLY: f64 = 0.56;
+/// Un bollo de papel que vuela en globo desde `from`, donde mide `r`, hasta que lo atajan.
+fn crumple(p: &Painter, from: Pos2, r: f32, (to, small): (Pos2, f32), t: f32) {
+    if t < 0.06 || t as f64 >= FLY { return }
+    let u = fx::part(t, 0.13, FLY as f32);
+    let k = fx::smooth(u);
+    let up = (to - from).length().min(420.0) * 0.4 * (u * std::f32::consts::PI).sin();
+    let unit = fx::back(fx::part(t, 0.06, 0.16)) * lerp(r, small, k) / 29.0;
+    let mut pen = Pen::new(p, unit);
+    props::ball(&mut pen, &Frame::new(from.lerp(to, k) - vec2(0.0, up), unit).turn(5.5 * u * u));
+    pen.flush(p);
 }
 
 /// Desde acá, los identificadores son de objetos originales vistos como capa.

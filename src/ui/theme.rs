@@ -22,6 +22,8 @@ pub struct Pal {
     pub blue_soft: Color32,
     pub yellow: Color32,
     pub green: Color32,
+    /// El papel cálido donde vive Cito.
+    pub cream: Color32,
 }
 
 const fn c(hex: u32) -> Color32 {
@@ -49,6 +51,7 @@ fn at(t: f32) -> Pal {
         blue_soft: m(0xE4EAFD, 0x232D4D),
         yellow: m(0xFFD23F, 0xFFD23F),
         green: m(0x168A55, 0x4CCB8C),
+        cream: m(0xFCF0DD, 0x2B2620),
     }
 }
 
@@ -138,9 +141,10 @@ impl Fonts {
     }
 }
 
-pub fn apply(ctx: &egui::Context, dark: bool, calm: bool) {
+/// Pone los colores. Con `now` cambian de golpe, sin fundirse.
+pub fn apply(ctx: &egui::Context, dark: bool, calm: bool, now: bool) {
     CALM.set(calm);
-    let t = ctx.animate_bool_with_time(egui::Id::unique("tema"), dark, if calm { 0.0 } else { 0.35 });
+    let t = ctx.animate_bool_with_time(egui::Id::unique("tema"), dark, if calm || now { 0.0 } else { 0.35 });
     let p = at(t);
     let first = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("tema-puesto")));
     if first == Some(t) {

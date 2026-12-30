@@ -103,6 +103,9 @@ fn of_page(a: &Page, b: &Page) -> Label {
     if !new.is_empty() {
         if gone.is_empty() && new.iter().all(|e| matches!(e.kind, Kind::Object { .. })) && a.edits != b.edits { return say(ic::STACK_PLUS, "Soltar del PDF como capa") }
         if !gone.is_empty() { return say(ic::STACK, "Combinar capas") }
+        // Cuando la fuente del PDF no trae alguna letra, el renglón viejo se va y entra un cuadro igual.
+        let swapped = b.edits.iter().any(|y| y.delete && !a.edit(y.obj).is_some_and(|x| x.delete));
+        if swapped && new.iter().all(|e| matches!(e.kind, Kind::Text { .. })) { return say(ic::TEXT_T, "Cambiar un texto del PDF") }
         return say(glyph(&new[0].kind), format!("Agregar {}", which(&new)));
     }
     if !gone.is_empty() { return say(ic::TRASH, format!("Borrar {}", which(&gone))) }

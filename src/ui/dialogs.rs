@@ -1,5 +1,7 @@
 //! Ventanas que piden algo: exportar, firmar, numerar, contraseñas y ajustes.
+use super::cito::{Hold, Place, Seat};
 use super::draw;
+use super::stage::{Kind as Does, Show};
 use super::editor::parse_ranges;
 use super::theme::{self, mix, pal};
 use super::widgets::{self, Look, spring};
@@ -57,13 +59,15 @@ pub struct ExportState {
     new_cert: bool,
     who: String,
     mail: String,
+    /// Si las capas siguen siendo capas. Sin tocar, según cómo vino el archivo.
+    layers: Option<bool>,
 }
 impl Default for ExportState {
     fn default() -> Self {
         let own = store::dir().join("certificado.p12");
         Self {
             range: String::new(), out: Out::Pdf, weight: Weight::Original, format: Format::Png, dpi: 150.0, lock: false, password: String::new(), print: true, copy: true,
-            cert: false, p12: own.exists().then_some(own), p12_pass: String::new(), reason: String::new(), new_cert: false, who: String::new(), mail: String::new(),
+            cert: false, p12: own.exists().then_some(own), p12_pass: String::new(), reason: String::new(), new_cert: false, who: String::new(), mail: String::new(), layers: None,
         }
     }
 }
@@ -117,6 +121,19 @@ enum Do {
     Close,
 }
 
+/// La tarjeta dice que no, de lado a lado.
+pub fn refuse(ctx: &egui::Context) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("que-no"), now));
+}
+fn shake(ctx: &egui::Context) -> f32 {
+    let Some(t0) = ctx.data(|d| d.get_temp::<f64>(Id::unique("que-no"))) else { return 0.0 };
+    let t = (ctx.input(|i| i.time) - t0) as f32 / 0.55;
+    if t >= 1.0 || theme::calm() { return 0.0 }
+    ctx.request_repaint();
+    (t * 21.0).sin() * 11.0 * (1.0 - t).powi(2)
+}
+
 pub fn show(app: &mut App, ui: &Ui) {
     let ctx = ui.ctx().clone();
     let a = spring(&ctx, Id::unique("modal"), app.dialog.is_some() as u8 as f32, 20.0, 0.0);
@@ -128,11 +145,15 @@ pub fn show(app: &mut App, ui: &Ui) {
         ui.painter().rect_filled(rr, 0, Color32::from_rgba_unmultiplied(12, 16, 30, (110.0 * a) as u8));
         resp
     });
-    let width = match &d { Dialog::Choice(_) => 560.0, Dialog::Sign(_) => 600.0, Dialog::Export(_) => 470.0, Dialog::Settings => 480.0, _ => 420.0 };
+    let width: f32 = match &d { Dialog::Choice(_) => 560.0, Dialog::Sign(_) => 600.0, Dialog::Export(_) => 470.0, Dialog::Settings => 620.0, _ => 420.0 };
+    // En una ventana chica la tarjeta ocupa todo el ancho, con un borde.
+    let edge = if r.width() < 560.0 { 16.0 } else { 24.0 };
+    let width = width.min(r.width() - 20.0 - edge * 2.0);
+    let holds = match &d { Dialog::Choice(_) => Hold::Photos, Dialog::Password { .. } => Hold::Lock, Dialog::Export(s) if s.out == Out::Pdf && s.lock => Hold::Lock, Dialog::Export(s) if s.out == Out::Pdf && s.cert => Hold::Stamp, Dialog::Export(_) | Dialog::Nup { .. } => Hold::Sheet, Dialog::Sign(_) => Hold::Sign, Dialog::Repeat(_) => Hold::Stamp, _ => Hold::Nothing };
     let mut act = Do::Stay;
-    egui::Area::new(Id::unique("modal")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, (1.0 - a) * 34.0)).show(&ctx, |ui| {
+    let card = egui::Area::new(Id::unique("modal")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(shake(&ctx), (1.0 - a) * 34.0)).show(&ctx, |ui| {
         ui.set_opacity(a);
-        egui::Frame::new().fill(p.surface).corner_radius(20).inner_margin(24.0).shadow(theme::shadow(60, 24, 0.28)).show(ui, |ui| {
+        egui::Frame::new().fill(p.surface).corner_radius(20).inner_margin(edge).shadow(theme::shadow(60, 24, 0.28)).show(ui, |ui| {
             ui.set_width(width);
             egui::ScrollArea::vertical().max_height(r.height() - 110.0).min_scrolled_height(r.height() - 110.0).show(ui, |ui| {
                 act = match &mut d {
@@ -147,7 +168,9 @@ pub fn show(app: &mut App, ui: &Ui) {
                 };
             });
         });
-    });
+    }).response.rect;
+    // Cito se sienta en el borde de la tarjeta, si arriba queda lugar.
+    if card.top() > 90.0 { app.cito.sit(Seat { place: Place::Card(holds), feet: pos2(card.right() - 74.0, card.top() + 3.0), size: 84.0, walk: None, shelf: None, room: r }) } else { app.cito.leave() }
     let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     if !(matches!(act, Do::Close) || esc || shade.inner.clicked()) && app.dialog.is_none() {
         app.dialog = Some(d);
@@ -159,11 +182,18 @@ fn header(ui: &mut Ui, title: &str, sub: &str) {
     if !sub.is_empty() { widgets::muted(ui, sub); }
     ui.add_space(8.0);
 }
+/// Enter hace lo mismo que el botón principal, salvo que haya otra cosa elegida.
+fn enter(ui: &Ui) -> bool {
+    !egui::Popup::is_any_open(ui.ctx()) && ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(egui::Key::Enter))
+}
+fn fine(ui: &mut Ui) -> Do {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| if widgets::button(ui, ic::CHECK, "Listo", Look::Primary).clicked() || enter(ui) { Do::Close } else { Do::Stay }).inner
+}
 /// Botones del pie. Devuelve `(cancelar, aceptar)`.
 fn footer(ui: &mut Ui, glyph: &str, ok: &str, on: bool) -> (bool, bool) {
     ui.add_space(12.0);
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let ok = ui.add_enabled_ui(on, |ui| widgets::button(ui, glyph, ok, Look::Primary).clicked()).inner;
+        let ok = ui.add_enabled_ui(on, |ui| widgets::button(ui, glyph, ok, Look::Primary).clicked() || (on && enter(ui))).inner;
         let no = widgets::button(ui, "", "Cancelar", Look::Ghost).clicked();
         (no, ok)
     }).inner
@@ -234,6 +264,13 @@ fn export_ui(app: &mut App, ui: &mut Ui, s: &mut ExportState) -> Do {
             widgets::segmented(ui, "peso", &mut s.weight, &[(Weight::Original, "Original"), (Weight::Light, "Liviano"), (Weight::Tiny, "Mínimo")]);
             widgets::muted(ui, match s.weight { Weight::Original => "Las fotos quedan intactas.", Weight::Light => "Fotos a 1600 px: ideal para mandar por mail.", Weight::Tiny => "Fotos a 900 px: se nota si se amplía." });
             ui.add_space(4.0);
+            let native = !ed.doc.native.is_empty();
+            if native || ed.doc.pages.iter().any(|p| !p.elements.is_empty()) {
+                let mut on = s.layers.unwrap_or(native);
+                if widgets::toggle(ui, &mut on, "Conservar las capas").changed() { s.layers = Some(on) }
+                let t = spring(ui.ctx(), Id::unique("exporta-capas"), on as u8 as f32, 20.0, 0.0);
+                widgets::fold(ui, Id::unique("exporta-capas-cuerpo"), t, |ui| { widgets::muted(ui, "Se prenden y se apagan en cualquier lector. Las ocultas también van, apagadas."); });
+            }
             ui.add_enabled_ui(!s.cert, |ui| { widgets::toggle(ui, &mut s.lock, "Proteger con contraseña"); });
             if s.lock {
                 ui.add(egui::TextEdit::singleline(&mut s.password).password(true).hint_text("Contraseña para abrirlo").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 7)));
@@ -313,13 +350,18 @@ fn run_export(app: &mut App, s: &ExportState, pages: Vec<usize>) {
         password: (s.lock && s.out == Out::Pdf).then(|| s.password.clone()),
         allow_print: s.print,
         allow_copy: s.copy,
-        layers: false,
+        layers: s.out == Out::Pdf && s.layers.unwrap_or(!doc.native.is_empty()),
     };
     match s.out {
         Out::Pdf => {
             let cert = s.cert.then(|| (s.p12.clone(), s.p12_pass.clone(), s.reason.clone()));
+            let heavy = s.weight != Weight::Original;
             app.pick_save(&name, "pdf", move |app, _, path| {
-                app.busy = Some(("Armando el PDF…".into(), None));
+                let mut show = Show::new(if heavy { Does::Press } else { Does::Eat }, if heavy { "Haciéndolo más liviano…" } else { "Armando el PDF…" }, "PDF", pages.len()).pages(&app.jobs, &doc, &pages);
+                (show.lock, show.seal) = (opt.password.is_some(), cert.is_some());
+                // Cuánto bajó sólo se puede decir si va entero.
+                if pages.len() == doc.pages.len() { show.before = doc.pruned().weight() }
+                app.play(show);
                 app.jobs.run(move || {
                     let r = (|| -> Res<()> {
                         let bytes = match cert {
@@ -339,9 +381,13 @@ fn run_export(app: &mut App, s: &ExportState, pages: Vec<usize>) {
             });
         }
         Out::Text => app.pick_save(&name, "txt", move |app, _, path| {
-            app.busy = Some(("Sacando el texto…".into(), None));
+            let show = Show::new(Does::Slurp, "Sacando el texto…", "TXT", pages.len());
+            let words = show.words.clone();
+            app.play(show);
             app.jobs.run(move || {
                 let r = pages.iter().map(|i| render::text(&doc, *i)).collect::<Res<Vec<_>>>().and_then(|t| {
+                    // Las letras de la sopa son las del documento.
+                    if let Ok(mut w) = words.lock() { *w = t.iter().flat_map(|t| t.split_whitespace()).flat_map(|w| w.chars().chain([' '])).take(900).collect() }
                     let t = t.join("\n\n");
                     if t.trim().is_empty() { return Err("Estas hojas no tienen texto: son imágenes".into()) }
                     store::write_safe(&path, t.as_bytes())
@@ -353,7 +399,8 @@ fn run_export(app: &mut App, s: &ExportState, pages: Vec<usize>) {
             let (format, dpi) = (s.format, s.dpi);
             app.pick_folder(move |app, _, dir| {
                 let prog = Arc::new(AtomicU32::new(0));
-                app.busy = Some((if out == Out::Svg { "Trazando…" } else { "Dibujando las hojas…" }.into(), Some(prog.clone())));
+                let (kind, text) = if out == Out::Svg { (Does::Trace, "Trazando…") } else { (Does::Shoot, "Sacándoles una foto…") };
+                app.play(Show::new(kind, text, if out == Out::Svg { "SVG".into() } else { format.ext().to_uppercase() }, pages.len()).pages(&app.jobs, &doc, &pages).progress(prog.clone()));
                 app.jobs.run(move || {
                     use rayon::prelude::*;
                     let (n, count) = (pages.len(), AtomicU32::new(0));
@@ -689,7 +736,7 @@ fn nup_ui(app: &mut App, ui: &mut Ui, cols: &mut usize, rows: &mut usize) -> Do 
     let (no, ok) = footer(ui, ic::CHECK, "Armar", true);
     if ok {
         let (doc, c, r) = (ed.doc.clone(), *cols, *rows);
-        app.busy = Some(("Acomodando…".into(), None));
+        app.play(Show::new(Does::Deal(c as u8, r as u8), "Acomodando…", "PDF", n).pages(&app.jobs, &doc, &(0..n).collect::<Vec<_>>()));
         app.jobs.run(move || {
             let name = format!("{} ({} por hoja)", doc.name, c * r);
             let res = export::build(&doc, &(0..n).collect::<Vec<_>>(), &Options::default()).and_then(|b| export::nup(&b, c, r, sheet)).and_then(|b| {
@@ -697,7 +744,7 @@ fn nup_ui(app: &mut App, ui: &mut Ui, cols: &mut usize, rows: &mut usize) -> Do 
                 d.add_pdf(Source::new(name, b), 0)?;
                 Ok(d)
             });
-            Box::new(move |app: &mut App, ctx: &egui::Context| { app.busy = None; match res { Ok(d) => app.open_doc(ctx, d), Err(e) => app.failed(e) } })
+            Box::new(move |app: &mut App, ctx: &egui::Context| match res { Ok(d) => { app.quiet(); app.open_doc(ctx, d) } Err(e) => app.failed(e) })
         });
         return Do::Close;
     }
@@ -714,29 +761,63 @@ fn info_ui(app: &mut App, ui: &mut Ui) -> Do {
     ch |= widgets::field(ui, "Palabras clave", &mut m.keywords, "").changed();
     if ch { ed.touch() }
     ui.add_space(12.0);
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| if widgets::button(ui, ic::CHECK, "Listo", Look::Primary).clicked() { Do::Close } else { Do::Stay }).inner
+    fine(ui)
 }
 
 fn settings_ui(app: &mut App, ui: &mut Ui) -> Do {
     header(ui, "Ajustes", "");
-    let mut ch = widgets::toggle(ui, &mut app.set.dark, "Tema oscuro").changed();
-    ch |= widgets::toggle(ui, &mut app.set.calm, "Menos movimiento").changed();
+    let mut ch = false;
+    let full = ui.available_width();
+    let wide = full > 520.0;
+    // Dos columnas si entran; si no, una abajo de la otra.
+    let half = if wide { (full - 24.0) / 2.0 } else { full };
+    let look = |ui: &mut Ui, app: &mut App| {
+        ui.set_width(half);
+        widgets::title(ui, "Aspecto");
+        let mut dark = app.set.dark;
+        let b = widgets::toggle(ui, &mut dark, "Tema oscuro");
+        if b.changed() { app.flip_theme(ui.ctx(), b.rect.left_center() + vec2(19.0, 0.0)) }
+        widgets::toggle(ui, &mut app.set.calm, "Menos movimiento").changed()
+    };
+    let cito = |ui: &mut Ui, app: &mut App| {
+        ui.set_width(half);
+        widgets::title(ui, "Cito");
+        let mut ch = widgets::toggle(ui, &mut app.set.buddy, "Que me acompañe").changed();
+        let t = spring(ui.ctx(), Id::unique("cito-habla"), app.set.buddy as u8 as f32, 20.0, 0.0);
+        widgets::fold(ui, Id::unique("cito-habla-cuerpo"), t, |ui| {
+            widgets::muted(ui, "Consejos y comentarios");
+            ch |= widgets::segmented(ui, "cito-comenta", &mut app.set.talk, &[(0, "Nunca"), (1, "Cada tanto"), (2, "Seguido")]);
+        });
+        ch | widgets::toggle(ui, &mut app.set.scenes, "Escenas al exportar").changed()
+    };
+    if wide {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 24.0;
+            ch |= ui.vertical(|ui| look(ui, app)).inner;
+            ch |= ui.vertical(|ui| cito(ui, app)).inner;
+        });
+    } else {
+        ch |= look(ui, app);
+        ui.add_space(8.0);
+        ch |= cito(ui, app);
+    }
     if ch { app.save_settings() }
+    if app.set.buddy { widgets::muted(ui, "Un clic y te cuenta algo. Clic derecho y le das órdenes. Arrastralo y se queda donde lo dejes."); }
     ui.add_space(10.0);
     widgets::title(ui, "Atajos");
-    egui::Grid::new("atajos").num_columns(2).spacing([18.0, 5.0]).show(ui, |ui| {
-        for (k, t) in [
-            ("Ctrl + O", "Abrir"), ("Ctrl + S", "Guardar proyecto"), ("Ctrl + E", "Exportar"), ("Ctrl + Z / Y", "Deshacer y rehacer"), ("Ctrl + D", "Duplicar"),
-            ("Ctrl + rueda", "Acercar y alejar"), ("Ctrl + 0", "Ajustar a la ventana"), ("Espacio + arrastrar", "Mover la vista"), ("V  T  P  M", "Elegir, texto, lápiz, resaltador"),
-            ("R  O  A  L", "Rectángulo, elipse, flecha, línea"), ("X  K", "Censurar, recortar"), ("Flechas", "Mover de a 1 pt; con Mayús, de a 10"),
-        ] {
+    egui::Grid::new("atajos").num_columns(if wide { 4 } else { 2 }).spacing([16.0, 5.0]).show(ui, |ui| {
+        for (i, (k, t)) in [
+            ("Ctrl + O", "Abrir"), ("Ctrl + S", "Guardar proyecto"), ("Ctrl + E", "Exportar"), ("Ctrl + Z / Y", "Deshacer y rehacer"), ("Ctrl + D", "Duplicar"), ("Ctrl + G", "Agrupar"),
+            ("Ctrl + rueda", "Acercar y alejar"), ("Ctrl + 0", "Ajustar a la ventana"), ("Espacio", "Arrastrar la vista"), ("F", "Ver sólo la hoja"), ("V  T  P  M", "Elegir, texto, lápiz, marcador"),
+            ("R  O  A  L", "Rectángulo, elipse, flecha, línea"), ("X  K  I", "Censurar, recortar, tomar color"), ("Flechas", "Mover; con Mayús, de a 10"),
+        ].into_iter().enumerate() {
             ui.label(egui::RichText::new(k).font(theme::strong(13.0)));
             widgets::muted(ui, t);
-            ui.end_row();
+            if !wide || i % 2 == 1 { ui.end_row() }
         }
     });
     ui.add_space(8.0);
     widgets::muted(ui, format!("Tus recientes y firmas están en {}", store::dir().display()));
     widgets::muted(ui, format!("Pdfcito {} · sin internet, sin cuentas, sin telemetría", env!("CARGO_PKG_VERSION")));
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| if widgets::button(ui, ic::CHECK, "Listo", Look::Primary).clicked() { Do::Close } else { Do::Stay }).inner
+    fine(ui)
 }

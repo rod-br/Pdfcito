@@ -3,6 +3,7 @@ use super::theme::{self, pal};
 use super::widgets::ease;
 use eframe::egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2, epaint::Vertex, pos2, vec2};
 use std::f32::consts::{PI, TAU};
+use std::ops::{Add, Mul, Sub};
 
 /// Azar fijo entre 0 y 1: el mismo par da siempre lo mismo, así nada tiembla entre cuadros.
 pub fn rnd(i: u32, k: u32) -> f32 {
@@ -26,7 +27,7 @@ pub fn smooth(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
-pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+pub fn lerp<T: Copy + Add<Output = T> + Sub<Output = T> + Mul<f32, Output = T>>(a: T, b: T, t: f32) -> T {
     a + (b - a) * t
 }
 
@@ -102,10 +103,57 @@ pub fn burst(p: &Painter, at: Pos2, r: f32, t: f32, n: u32, c: Color32) {
     }
 }
 
+/// Resplandor redondo que se deshace hacia el borde.
+pub fn glow(p: &Painter, at: Pos2, r: f32, col: Color32) {
+    const N: u32 = 40;
+    let mut m = Mesh::default();
+    m.colored_vertex(at, col);
+    for (d, a) in [(0.3, 0.86), (0.6, 0.42), (0.82, 0.11), (1.0, 0.0)] {
+        for i in 0..N { m.colored_vertex(at + Vec2::angled(TAU * i as f32 / N as f32) * r * d, col.gamma_multiply(a)); }
+    }
+    for i in 0..N {
+        let next = (i + 1) % N;
+        m.add_triangle(0, 1 + i, 1 + next);
+        for ring in 0..3 {
+            let (a, b) = (1 + ring * N, 1 + (ring + 1) * N);
+            m.add_triangle(a + i, a + next, b + i);
+            m.add_triangle(a + next, b + next, b + i);
+        }
+    }
+    p.add(m);
+}
 /// Un cuadrilátero de cuatro puntas cualquiera visto como superficie: `u` y `v` de 0 a 1.
 pub fn inside(q: &[Pos2; 4], u: f32, v: f32) -> Pos2 {
     let (a, b) = (q[0].lerp(q[1], u), q[3].lerp(q[2], u));
     a.lerp(b, v)
+}
+/// Sombra blanda con la forma de una hoja torcida, corrida `down` hacia abajo.
+pub fn shade(p: &Painter, q: &[Pos2; 4], blur: f32, down: f32, col: Color32) {
+    const K: usize = 5;
+    const N: u32 = 4 * K as u32;
+    let mut m = Mesh::default();
+    m.colored_vertex(inside(q, 0.5, 0.5) + vec2(0.0, down), col);
+    for (out, a) in [(-0.75, 1.0), (-0.1, 0.52), (0.42, 0.14), (1.0, 0.0)] {
+        for i in 0..4 {
+            let b = q[i];
+            let (n, o) = ((b - q[(i + 3) % 4]).rot90().normalized(), (q[(i + 1) % 4] - b).rot90().normalized());
+            for j in 0..K {
+                // Hacia adentro la esquina es un solo punto; hacia afuera, un arco.
+                let d = if out < 0.0 { n + o } else { lerp(n, o, j as f32 / (K - 1) as f32).normalized() };
+                m.colored_vertex(b + d * blur * out + vec2(0.0, down), col.gamma_multiply(a));
+            }
+        }
+    }
+    for i in 0..N {
+        let next = (i + 1) % N;
+        m.add_triangle(0, 1 + i, 1 + next);
+        for ring in 0..3 {
+            let (a, b) = (1 + ring * N, 1 + (ring + 1) * N);
+            m.add_triangle(a + i, a + next, b + i);
+            m.add_triangle(a + next, b + next, b + i);
+        }
+    }
+    p.add(m);
 }
 /// Superficie que se dibuja a partir de una función: sirve para doblar, enrollar o tragar una hoja.
 pub fn cloth(tex: Option<TextureId>, n: (u32, u32), f: impl Fn(f32, f32) -> (Pos2, Color32)) -> Mesh {
@@ -147,6 +195,7 @@ pub fn swallow(q: [Pos2; 4], mouth: Pos2, lips: f32, t: f32) -> impl Fn(f32, f32
 }
 /// Sombra chata en el piso.
 pub fn ground(p: &Painter, at: Pos2, r: Vec2, a: f32) {
+    if r.x < 5.0 || a <= 0.01 { return }
     for (k, o) in [(1.0, 0.05), (0.82, 0.07), (0.62, 0.08)] {
         p.add(Shape::ellipse_filled(at, r * k, Color32::BLACK.gamma_multiply(o * a)));
     }

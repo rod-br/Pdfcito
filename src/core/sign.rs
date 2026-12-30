@@ -72,7 +72,7 @@ pub fn open_p12(bytes: &[u8], password: &str) -> Res<Identity> {
         .map_err(|_| "No pude abrir el certificado: revisá la contraseña".to_string())?;
     let (_, c) = ks.private_key_chain().ok_or("El archivo no tiene una clave privada")?;
     let key = RsaPrivateKey::from_pkcs8_der(c.key().as_der()).map_err(|_| "Por ahora sólo se admiten certificados RSA".to_string())?;
-    let chain: Vec<Certificate> = c.certs().iter().map(|c| Certificate::from_der(c.as_der())).collect::<Result<_, _>>().msg("Certificado dañado")?;
+    let chain: Vec<Certificate> = c.certs().iter().map(|c| Certificate::from_der(c.as_der())).collect::<Result<_, _>>().unread("No pude leer el certificado")?;
     let name = common_name(chain.first().ok_or("El archivo no tiene un certificado")?);
     Ok(Identity { key: SigningKey::new(key), chain, name })
 }

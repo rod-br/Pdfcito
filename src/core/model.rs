@@ -712,6 +712,10 @@ impl Doc {
         }
         self.pages.insert(i + 1, p);
     }
+    /// Lo que pesan los archivos que tiene adentro, tal como entraron.
+    pub fn weight(&self) -> u64 {
+        self.sources.values().map(|s| s.bytes.len()).chain(self.assets.values().map(|a| a.bytes.len())).sum::<usize>() as u64
+    }
     /// ¿Alguna capa propia de este PDF está distinta de como venía?
     pub fn native_changed(&self, src: u32) -> bool {
         self.native.iter().any(|n| n.src == src && n.on != n.initial)

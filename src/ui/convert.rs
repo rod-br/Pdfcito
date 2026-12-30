@@ -1,9 +1,10 @@
 //! Taller de imágenes: lista, vista previa antes/después y conversión en tanda.
+use super::cito::{Act, Place, Seat};
 use super::dialogs::weight;
 use super::jobs::color_image;
-use super::mascot::{self, Mood};
+use super::stage::{Kind, Show};
 use super::theme::{self, mix, pal};
-use super::widgets::{self, Float, Look, appear, spring, step};
+use super::widgets::{self, Float, Look, Room, appear, spring, step};
 use crate::app::{App, Intent, Screen};
 use crate::core::images::{self, Format, Resize, Tweaks};
 use crate::core::model::*;
@@ -55,12 +56,14 @@ pub struct Convert {
     split: f32,
     cropping: bool,
     crop_from: Option<Pos2>,
+    /// En una ventana angosta, si el cajón de ajustes está abierto.
+    open: bool,
 }
 impl Default for Convert {
     fn default() -> Self {
         Self {
             items: vec![], next: 1, at: 0, format: Format::Jpg, quality: 85.0, out: None, preview: None, wanted: None, working: false, estimate: None,
-            split: 0.5, cropping: false, crop_from: None,
+            split: 0.5, cropping: false, crop_from: None, open: false,
         }
     }
 }
@@ -97,7 +100,10 @@ impl Convert {
                     let t = color_image(&s.thumbnail(120, 120).to_rgba8());
                     (n, Arc::new(i), Arc::new(s), t)
                 }).collect::<Vec<_>>());
-                Box::new(move |app: &mut App, ctx: &egui::Context| app.conv.loaded(ctx, id, r))
+                Box::new(move |app: &mut App, ctx: &egui::Context| {
+                    app.cito.react(if r.is_ok() { Act::Flash } else { Act::Oops });
+                    app.conv.loaded(ctx, id, r)
+                })
             });
         }
     }
@@ -122,6 +128,19 @@ impl Convert {
         }
     }
 
+    fn remove(&mut self, id: u64) {
+        let Some(k) = self.items.iter().position(|i| i.id == id) else { return };
+        self.items.remove(k);
+        // Queda elegida la que ocupó su lugar.
+        if self.at == id { self.at = self.items.get(k).or(self.items.last()).map_or(0, |i| i.id) }
+    }
+    /// Hay fotos listas y nadie las está convirtiendo.
+    fn idle(&self) -> bool { self.items.iter().any(|i| i.full.is_some()) && !self.items.iter().any(|i| i.state == State::Working) }
+    /// Lo que dice el botón.
+    fn promise(&self) -> String {
+        let n = self.items.iter().filter(|i| i.full.is_some()).count();
+        format!("Convertir {} a {}", if n == 1 { "1 imagen".into() } else { format!("{n} imágenes") }, self.format.ext().to_uppercase())
+    }
     fn current(&mut self) -> Option<&mut Item> {
         let at = self.at;
         self.items.iter_mut().find(|i| i.id == at)
@@ -132,13 +151,41 @@ impl Convert {
             return empty(app, ui);
         }
         let full = ui.max_rect();
-        let list = Rect::from_min_size(full.min, vec2(262.0, full.height()));
-        let side = Rect::from_min_max(pos2(full.right() - 312.0, full.top()), full.max);
-        let mid = Rect::from_min_max(pos2(list.right(), full.top()), pos2(side.left(), full.bottom()));
+        let room = widgets::room(ui.ctx());
         app.conv.refresh(ui.ctx(), &app.jobs);
-        ui.float(egui::UiBuilder::new().max_rect(list), |ui| list_ui(app, ui));
-        ui.float(egui::UiBuilder::new().max_rect(mid), |ui| app.conv.preview_ui(ui));
-        ui.float(egui::UiBuilder::new().max_rect(side), |ui| side_ui(app, ui));
+        let mut mid = full;
+        let (list, side, bar);
+        if room == Room::Small {
+            // Las fotos arriba, los ajustes en un cajón que sube desde abajo.
+            let open = spring(ui.ctx(), Id::unique("cajon-fotos"), app.conv.open as u8 as f32, 17.0, 0.12).max(0.0);
+            let h = (full.height() * 0.54).clamp(190.0, 460.0);
+            list = Rect::from_min_size(full.min, vec2(full.width(), 74.0));
+            bar = Rect::from_min_size(pos2(full.left(), full.bottom() - 58.0 - h * open), vec2(full.width(), 58.0));
+            side = Rect::from_min_size(bar.left_bottom(), vec2(full.width(), h));
+            (mid.min.y, mid.max.y) = (list.bottom(), bar.top());
+        } else {
+            let (l, s) = if room == Room::Wide { (262.0, 312.0) } else { (76.0, 288.0) };
+            list = Rect::from_min_size(full.min, vec2(l, full.height()));
+            side = Rect::from_min_max(pos2(full.right() - s, full.top()), full.max);
+            bar = Rect::NOTHING;
+            (mid.min.x, mid.max.x) = (list.right(), side.left());
+        }
+        let size = if room == Room::Small { 66.0 } else { 84.0 };
+        // Si la foto no abre, él mismo sale a dar la cara.
+        let sorry = app.conv.current().is_some_and(|i| matches!(i.state, State::Failed(_))) && mid.height() > 220.0;
+        app.cito.sit(if sorry {
+            Seat { place: Place::Lobby, feet: mid.center() + vec2(0.0, 14.0), size: 120.0, walk: None, shelf: None, room: mid }
+        } else {
+            Seat { place: Place::Desk, feet: mid.right_bottom(), size, walk: Some(egui::Rangef::new(mid.left() + size * 0.62, mid.right() - size * 0.74)), shelf: None, room: mid }
+        });
+        ui.float(egui::UiBuilder::new().max_rect(mid).id_salt("foto"), |ui| app.conv.preview_ui(ui, sorry && !app.set.buddy));
+        ui.float(egui::UiBuilder::new().max_rect(list).id_salt("lista"), |ui| if room == Room::Wide { list_ui(app, ui) } else { thumbs_ui(app, ui, room == Room::Small) });
+        if room == Room::Small {
+            ui.float(egui::UiBuilder::new().max_rect(bar).id_salt("barra"), |ui| bar_ui(app, ui));
+            if side.top() < full.bottom() { ui.float(egui::UiBuilder::new().max_rect(side).id_salt("cajon"), |ui| drawer_ui(app, ui)) }
+        } else {
+            ui.float(egui::UiBuilder::new().max_rect(side).id_salt("ajustes"), |ui| side_ui(app, ui));
+        }
     }
 
     /// Pide la vista previa y el peso estimado, de a uno por vez.
@@ -190,21 +237,23 @@ impl Convert {
         }
     }
 
-    fn preview_ui(&mut self, ui: &mut Ui) {
+    fn preview_ui(&mut self, ui: &mut Ui, alone: bool) {
         let p = pal();
         let r = ui.max_rect();
+        ui.set_clip_rect(ui.clip_rect().intersect(r));
         let (at, cropping) = (self.at, self.cropping);
         let Some(it) = self.items.iter_mut().find(|i| i.id == at) else { return };
-        let area = Rect::from_min_max(r.min + vec2(26.0, 26.0), r.max - vec2(26.0, 74.0));
+        let edge = if r.width() < 560.0 || r.height() < 420.0 { 16.0 } else { 26.0 };
+        let area = Rect::from_min_max(r.min + Vec2::splat(edge), r.max - vec2(edge, edge + 40.0));
         if let State::Failed(e) = &it.state {
-            mascot::draw(ui, r.center() - vec2(0.0, 40.0), 110.0, Mood::Calm);
-            ui.painter().text(r.center() + vec2(0.0, 46.0), Align2::CENTER_CENTER, e, theme::strong(15.0), p.red);
+            if alone { ui.painter().text(r.center() - vec2(0.0, 26.0), Align2::CENTER_CENTER, ic::IMAGE_BROKEN, theme::body(64.0), p.muted); }
+            let mut j = egui::text::LayoutJob::simple(e.clone(), theme::strong(15.0), p.red, (r.width() - 60.0).min(420.0));
+            j.halign = egui::Align::Center;
+            let g = ui.painter().layout_job(j);
+            ui.painter().galley(pos2(r.center().x, r.center().y + 34.0), g, p.red);
             return;
         }
-        let Some(tex) = self.preview.clone().filter(|_| self.wanted.as_ref().is_some_and(|w| w.0 == at)) else {
-            mascot::draw(ui, r.center(), 110.0, Mood::Chewing);
-            return;
-        };
+        let Some(tex) = self.preview.clone().filter(|_| self.wanted.as_ref().is_some_and(|w| w.0 == at)) else { return developing(ui, area) };
         let s = tex.resolution_vec2();
         let k = (area.width() / s.x).min(area.height() / s.y);
         // El tamaño también se anima: al girar o recortar, la imagen se acomoda.
@@ -269,8 +318,48 @@ impl Convert {
         let (fw, fh) = it.tweaks.final_size(it.size);
         let est = self.estimate.as_ref().and_then(|e| e.4);
         let line = format!("{fw} × {fh} px   ·   {} {}", if it.bytes > 0 { format!("{} →", weight(it.bytes)) } else { String::new() }, est.map_or("midiendo…".into(), weight));
-        ui.painter().text(pos2(r.center().x, r.bottom() - 38.0), Align2::CENTER_CENTER, line, theme::strong(14.0), p.muted);
+        ui.painter().text(pos2(r.center().x, r.bottom() - edge * 0.5 - 24.0), Align2::CENTER_CENTER, line, theme::strong(14.0), p.muted);
     }
+}
+
+/// La foto se va revelando mientras se abre.
+fn developing(ui: &Ui, area: Rect) {
+    let p = pal();
+    let t = ui.input(|i| i.time) as f32;
+    let k = (area.width() / 4.0).min(area.height() / 3.4).min(96.0);
+    let r = Rect::from_center_size(area.center(), vec2(4.0, 3.4) * k);
+    let q = ui.painter();
+    q.add(theme::shadow(26, 8, 0.14).as_shape(r, 10));
+    q.rect_filled(r, 10, p.surface);
+    let pic = Rect::from_min_max(r.min + Vec2::splat(k * 0.18), r.max - vec2(k * 0.18, k * 0.62));
+    q.rect_filled(pic, 6, p.sunken);
+    let q = q.with_clip_rect(pic.intersect(ui.clip_rect()));
+    let ink = mix(p.sunken, p.muted, 0.22 + 0.1 * (t * 2.6).sin());
+    q.circle_filled(pic.min + pic.size() * vec2(0.74, 0.3), k * 0.24, ink);
+    for (x, y, w) in [(0.3, 0.42, 1.5), (0.72, 0.58, 1.2)] {
+        let top = pic.min + pic.size() * vec2(x, y);
+        q.add(egui::Shape::convex_polygon(vec![top, pos2(top.x + w * k, pic.bottom() + 2.0), pos2(top.x - w * k, pic.bottom() + 2.0)], ink, Stroke::NONE));
+    }
+    if !theme::calm() {
+        let x = pic.left() + ((t * 0.8).fract() * 1.8 - 0.4) * pic.width();
+        let (a, b) = (Color32::from_white_alpha(0), Color32::from_white_alpha(if ui.visuals().dark_mode { 26 } else { 150 }));
+        let mut m = egui::Mesh::default();
+        for (dx, c) in [(-0.7, a), (0.0, b), (0.7, a)] {
+            m.colored_vertex(pos2(x + (dx + 0.3) * k, pic.top()), c);
+            m.colored_vertex(pos2(x + (dx - 0.3) * k, pic.bottom()), c);
+        }
+        for i in [0u32, 2] { m.add_triangle(i, i + 1, i + 2); m.add_triangle(i + 1, i + 2, i + 3) }
+        q.add(m);
+    }
+    ui.painter().text(pos2(r.center().x, r.bottom() - k * 0.31), Align2::CENTER_CENTER, "Revelando…", theme::strong((k * 0.19).max(12.0)), p.muted);
+    ui.ctx().request_repaint();
+}
+/// Arco que gira.
+fn spinner(ui: &Ui, c: Pos2, r: f32, w: f32, col: Color32) {
+    let a = ui.input(|i| i.time) as f32 * 5.0;
+    let pts: Vec<Pos2> = (0..14).map(|k| c + Vec2::angled(a + k as f32 * 0.3) * r).collect();
+    ui.painter().add(egui::Shape::line(pts, Stroke::new(w, col)));
+    ui.ctx().request_repaint();
 }
 
 fn checker(ui: &Ui, r: Rect) {
@@ -288,16 +377,20 @@ fn checker(ui: &Ui, r: Rect) {
 
 fn empty(app: &mut App, ui: &mut Ui) {
     let p = pal();
-    let r = ui.max_rect().shrink(40.0);
+    let r = ui.max_rect().shrink(if ui.max_rect().width() < 640.0 { 16.0 } else { 40.0 });
     let resp = ui.interact(r, Id::unique("sin-imagenes"), Sense::click());
     let h = spring(ui.ctx(), resp.id, resp.hovered() as u8 as f32, 16.0, 0.0);
     ui.painter().rect_filled(r, 24, p.surface);
     widgets::marching(ui, r.shrink(16.0 - 3.0 * h), 16.0, Stroke::new(1.8, mix(p.line, p.green, 0.3 + 0.7 * h)), 10.0 + 30.0 * h);
     let c = r.center() - vec2(0.0, 80.0);
-    mascot::draw(ui, c, 150.0, Mood::Calm);
+    app.cito.sit(Seat { place: Place::Lobby, feet: c + vec2(0.0, 82.0), size: 150.0, walk: None, shelf: None, room: r });
     ui.painter().text(c + vec2(0.0, 118.0), Align2::CENTER_CENTER, "Traé tus imágenes", theme::display(28.0), p.ink);
-    ui.painter().text(c + vec2(0.0, 150.0), Align2::CENTER_CENTER, "HEIC del iPhone, JPG, PNG, WebP, AVIF, JPEG XL, TIFF, SVG… o un PDF", theme::body(15.0), p.muted);
-    let b = Rect::from_center_size(c + vec2(0.0, 194.0), vec2(180.0, 36.0));
+    let mut j = egui::text::LayoutJob::simple("HEIC del iPhone, JPG, PNG, WebP, AVIF, JPEG XL, TIFF, SVG… o un PDF".into(), theme::body(15.0), p.muted, (r.width() - 72.0).min(520.0));
+    j.halign = egui::Align::Center;
+    let g = ui.painter().layout_job(j);
+    let low = c.y + 141.0 + g.size().y;
+    ui.painter().galley(pos2(c.x, c.y + 141.0), g, p.muted);
+    let b = Rect::from_center_size(pos2(c.x, low + 36.0), vec2(180.0, 36.0));
     let go = ui.float(egui::UiBuilder::new().max_rect(b), |ui| widgets::button_sized(ui, ic::FOLDER_OPEN, "Elegir imágenes", Look::Primary, 180.0).clicked());
     if go || resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { app.pick(Intent::Convert) }
 }
@@ -333,12 +426,7 @@ fn list_ui(app: &mut App, ui: &mut Ui) {
                 let h = spring(ui.ctx(), resp.id.with("h"), resp.contains_pointer() as u8 as f32, 22.0, 0.0);
                 ui.painter().rect_filled(q, 12, mix(p.surface, mix(p.hover, p.blue_soft, on), on.max(h * 0.8)));
                 let tr = Rect::from_min_size(q.min + vec2(8.0, 8.0), Vec2::splat(52.0));
-                ui.painter().rect_filled(tr, 8, p.sunken);
-                if let Some(t) = &it.tex {
-                    let s = t.resolution_vec2();
-                    let k = (52.0 / s.x).min(52.0 / s.y);
-                    ui.painter().image(t.id(), Rect::from_center_size(tr.center(), s * k), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                }
+                thumb(ui, widgets::scaled(tr, 1.0 + 0.05 * h), it);
                 let x = tr.right() + 10.0;
                 let mut j = egui::text::LayoutJob::simple_singleline(it.name.clone(), theme::strong(13.5), p.ink);
                 j.wrap = egui::text::TextWrapping::truncate_at_width(q.right() - x - 30.0);
@@ -354,12 +442,7 @@ fn list_ui(app: &mut App, ui: &mut Ui) {
                 ui.painter().text(pos2(x, q.top() + 44.0), Align2::LEFT_CENTER, t, theme::body(12.5), col);
                 let end = pos2(q.right() - 18.0, q.center().y);
                 match &it.state {
-                    State::Working | State::Loading => {
-                        let a = ui.input(|i| i.time) as f32 * 5.0;
-                        let pts: Vec<Pos2> = (0..14).map(|k| end + Vec2::angled(a + k as f32 * 0.3) * 8.0).collect();
-                        ui.painter().add(egui::Shape::line(pts, Stroke::new(2.4, p.blue)));
-                        ui.ctx().request_repaint();
-                    }
+                    State::Working | State::Loading => spinner(ui, end, 8.0, 2.4, p.blue),
                     State::Done(..) if h < 0.5 => {
                         let a = appear(ui.ctx(), Id::unique(("ok", it.id)), 0.0, 0.4);
                         ui.painter().text(end, Align2::CENTER_CENTER, ic::CHECK_CIRCLE, theme::filled(21.0 * a.max(0.05)), p.green);
@@ -374,11 +457,139 @@ fn list_ui(app: &mut App, ui: &mut Ui) {
                 if resp.clicked() && del.is_none() { pick = Some(it.id) }
             }
             if let Some(id) = pick { c.at = id; c.cropping = false }
-            if let Some(id) = del {
-                c.items.retain(|i| i.id != id);
-                if c.at == id { c.at = c.items.first().map_or(0, |i| i.id) }
-            }
+            if let Some(id) = del { c.remove(id) }
         });
+    });
+}
+/// Miniatura cuadrada: la foto la llena y lo que sobra se recorta parejo de los dos lados.
+fn thumb(ui: &Ui, r: Rect, it: &Item) {
+    let p = pal();
+    ui.painter().rect_filled(r, 10, p.sunken);
+    match &it.tex {
+        Some(t) => {
+            let s = t.resolution_vec2();
+            let uv = Rect::from_center_size(pos2(0.5, 0.5), Vec2::splat(s.min_elem()) / s);
+            let a = appear(ui.ctx(), Id::unique(("mini-luz", it.id)), 0.0, 0.4);
+            ui.painter().add(egui::epaint::RectShape::filled(r, 10, Color32::WHITE.gamma_multiply(a)).with_texture(t.id(), uv));
+        }
+        None => { ui.painter().text(r.center(), Align2::CENTER_CENTER, if matches!(it.state, State::Failed(_)) { ic::IMAGE_BROKEN } else { ic::IMAGE }, theme::body(22.0), p.muted); }
+    }
+    ui.painter().rect_stroke(r, 10, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+}
+/// Con poco lugar la lista son sólo miniaturas, en columna o en fila.
+fn thumbs_ui(app: &mut App, ui: &mut Ui, flat: bool) {
+    let p = pal();
+    let r = ui.max_rect();
+    const CELL: f32 = 54.0;
+    let step_by = CELL + 9.0;
+    ui.painter().rect_filled(r, 0, p.surface);
+    if flat { ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, p.line)); } else { ui.painter().vline(r.right(), r.y_range(), Stroke::new(1.0, p.line)); }
+    let along = if flat { vec2(1.0, 0.0) } else { vec2(0.0, 1.0) };
+    let first = Rect::from_min_size(r.min + if flat { vec2(12.0, 10.0) } else { vec2((r.width() - CELL) / 2.0, 14.0) }, Vec2::splat(CELL));
+    let add = ui.interact(first, Id::unique("sumar-fotos"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    add.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Agregar más"));
+    let h = spring(ui.ctx(), add.id, add.hovered() as u8 as f32, 22.0, 0.3);
+    ui.painter().rect_filled(first, 11, mix(p.sunken, p.blue_soft, h));
+    widgets::marching(ui, first.shrink(1.0), 10.0, Stroke::new(1.4, mix(p.muted.gamma_multiply(0.6), p.blue, h)), 26.0 * h);
+    ui.painter().text(first.center(), Align2::CENTER_CENTER, ic::PLUS, theme::body(20.0 + 3.0 * h), mix(p.muted, p.blue, h));
+    widgets::hint(ui, &add, "Agregar más", "", if flat { vec2(0.0, 1.0) } else { vec2(1.0, 0.0) });
+    if add.clicked() { app.pick(Intent::Convert) }
+    // La fila sigue de largo por debajo del borde.
+    let rest = Rect::from_min_max(first.min + along * step_by - vec2(4.0, 4.0), if flat { pos2(r.right(), first.bottom() + 4.0) } else { pos2(first.right() + 4.0, r.bottom()) });
+    ui.float(egui::UiBuilder::new().max_rect(rest).id_salt("miniaturas"), |ui| {
+        ui.style_mut().always_scroll_the_only_direction = true;
+        egui::ScrollArea::new([flat, !flat]).id_salt(("miniaturas", flat)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).auto_shrink(false).show(ui, |ui| {
+            let c = &mut app.conv;
+            let long = c.items.len() as f32 * step_by + 8.0;
+            let (area, _) = ui.allocate_exact_size(if flat { vec2(long, CELL + 8.0) } else { vec2(CELL + 8.0, long) }, Sense::hover());
+            let (mut pick, mut del) = (None, None);
+            let dt = widgets::dt(ui.ctx());
+            for (i, it) in c.items.iter_mut().enumerate() {
+                let to = i as f32 * step_by;
+                step(&mut it.y.0, &mut it.y.1, to, dt, 18.0, 0.25);
+                if it.y.0 != to { ui.ctx().request_repaint() }
+                let q = Rect::from_min_size(area.min + Vec2::splat(4.0) + along * it.y.0, Vec2::splat(CELL));
+                if !ui.is_rect_visible(q.expand(4.0)) { continue }
+                let resp = ui.interact(q, Id::unique(("mini", it.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &it.name));
+                let on = spring(ui.ctx(), resp.id.with("on"), (it.id == c.at) as u8 as f32, 22.0, 0.35);
+                let h = spring(ui.ctx(), resp.id.with("h"), resp.contains_pointer() as u8 as f32, 22.0, 0.0);
+                let q = widgets::scaled(q, 1.0 - 0.06 * on);
+                thumb(ui, q, it);
+                if on > 0.02 { ui.painter().rect_stroke(q.expand(3.0), 13, Stroke::new(2.4, p.blue.gamma_multiply(on.min(1.0))), egui::StrokeKind::Inside); }
+                let c = q.right_bottom() - Vec2::splat(9.0);
+                match &it.state {
+                    State::Working | State::Loading => { ui.painter().circle_filled(c, 10.0, p.surface); spinner(ui, c, 5.5, 2.0, p.blue) }
+                    State::Done(..) => { let a = appear(ui.ctx(), Id::unique(("ok", it.id)), 0.0, 0.4); ui.painter().circle_filled(c, 9.0 * a, p.surface); ui.painter().text(c, Align2::CENTER_CENTER, ic::CHECK_CIRCLE, theme::filled(18.0 * a.max(0.06)), p.green); }
+                    State::Failed(_) => { ui.painter().circle_filled(c, 9.0, p.surface); ui.painter().text(c, Align2::CENTER_CENTER, ic::WARNING_CIRCLE, theme::filled(18.0), p.red); }
+                    State::Ready => {}
+                }
+                // La equis, para la elegida o la que se está por tocar.
+                let x = h.max(on.clamp(0.0, 1.0) * flat as u8 as f32);
+                if x > 0.05 {
+                    let c = q.right_top() + vec2(-9.0, 9.0);
+                    let xr = ui.interact(Rect::from_center_size(c, Vec2::splat(22.0)), resp.id.with("x"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    xr.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Quitar"));
+                    ui.painter().circle_filled(c, 9.0 * x, mix(Color32::from_black_alpha(170), p.red, xr.hovered() as u8 as f32));
+                    ui.painter().text(c, Align2::CENTER_CENTER, ic::X, theme::body((11.0 * x).max(1.0)), Color32::WHITE);
+                    if xr.clicked() { del = Some(it.id) }
+                }
+                if !flat { widgets::hint(ui, &resp, &it.name, "", vec2(1.0, 0.0)) }
+                if resp.clicked() && del.is_none() { pick = Some(it.id) }
+            }
+            if let Some(id) = pick { c.at = id; c.cropping = false }
+            if let Some(id) = del { c.remove(id) }
+        });
+    });
+}
+
+/// Lo que queda a mano en una ventana angosta.
+fn bar_ui(app: &mut App, ui: &mut Ui) {
+    let p = pal();
+    let r = ui.max_rect();
+    ui.interact(r, Id::unique("barra-fotos"), Sense::click_and_drag());
+    ui.painter().rect_filled(r, 0, p.surface);
+    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, p.line));
+    ui.float(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if widgets::icon(ui, ic::SLIDERS_HORIZONTAL, "Formato y retoques", app.conv.open).clicked() { app.conv.open = !app.conv.open }
+        ui.add_enabled_ui(app.conv.idle(), |ui| {
+            let w = ui.available_width() - 34.0 - 8.0;
+            if widgets::button_sized(ui, ic::SWAP, &app.conv.promise(), Look::Primary, w).clicked() { run(app) }
+            if widgets::icon(ui, ic::FILE_PDF, "Armar un PDF con todas", false).clicked() { to_pdf(app, ui.ctx()) }
+        });
+    });
+}
+fn drawer_ui(app: &mut App, ui: &mut Ui) {
+    let r = ui.max_rect();
+    ui.interact(r, Id::unique("cajon-tapa"), Sense::click_and_drag());
+    ui.painter().rect_filled(r, 0, pal().surface);
+    ui.set_clip_rect(ui.clip_rect().intersect(r));
+    ui.float(egui::UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 0.0))), |ui| {
+        egui::ScrollArea::vertical().id_salt("ajustes-cajon").auto_shrink(false).show(ui, |ui| {
+            ui.add_space(4.0);
+            goes_ui(app, ui);
+            ui.add_space(6.0);
+            let c = &mut app.conv;
+            if ui.available_width() > 540.0 {
+                ui.spacing_mut().item_spacing.x = 28.0;
+                ui.columns(2, |u| { u[0].spacing_mut().item_spacing.x = 8.0; u[1].spacing_mut().item_spacing.x = 8.0; shape_ui(c, &mut u[0]); tone_ui(c, &mut u[1]) });
+            } else {
+                shape_ui(c, ui);
+                ui.add_space(10.0);
+                tone_ui(c, ui);
+            }
+            ui.add_space(20.0);
+        });
+    });
+}
+/// Dónde van a parar los convertidos.
+fn goes_ui(app: &mut App, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        widgets::muted(ui, match &app.conv.out { None => "Se guardan junto a los originales".into(), Some(d) => format!("En {}", d.file_name().unwrap_or(d.as_os_str()).to_string_lossy()) });
+        if ui.add(egui::Label::new(egui::RichText::new("Cambiar").font(theme::strong(13.0)).color(pal().blue)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            app.pick_folder(|app, _, d| app.conv.out = Some(d));
+        }
     });
 }
 
@@ -392,88 +603,91 @@ fn side_ui(app: &mut App, ui: &mut Ui) {
     ui.float(egui::UiBuilder::new().max_rect(body), |ui| {
         egui::ScrollArea::vertical().id_salt("ajustes").auto_shrink(false).show(ui, |ui| {
             ui.add_space(16.0);
-            let c = &mut app.conv;
-            widgets::title(ui, "Convertir a");
-            formats(ui, &mut c.format);
-            widgets::muted(ui, c.format.hint());
-            if c.format.has_quality() { widgets::slider(ui, "Calidad", &mut c.quality, 10.0..=100.0, 85.0, |v| format!("{v:.0}")); }
-            let many = c.items.len() > 1;
-            let Convert { items, at, cropping, .. } = c;
-            let Some(it) = items.iter_mut().find(|i| i.id == *at) else { return };
-            let (w, h) = it.size;
-            let t = &mut it.tweaks;
+            shape_ui(&mut app.conv, ui);
             ui.add_space(10.0);
-            widgets::title(ui, "Tamaño");
-            #[derive(PartialEq, Clone, Copy)]
-            enum M { Same, Pct, Side, Exact }
-            let mut m = match t.resize { Resize::None => M::Same, Resize::Percent(_) => M::Pct, Resize::Longest(_) => M::Side, Resize::Exact(..) => M::Exact };
-            if widgets::segmented(ui, "tamano", &mut m, &[(M::Same, "Igual"), (M::Pct, "%"), (M::Side, "Lado"), (M::Exact, "Exacto")]) {
-                t.resize = match m { M::Same => Resize::None, M::Pct => Resize::Percent(50), M::Side => Resize::Longest(1920.min(w.max(h)).max(16)), M::Exact => Resize::Exact(w.max(1), h.max(1)) };
-            }
-            match &mut t.resize {
-                Resize::None => {}
-                Resize::Percent(v) => { let mut f = *v as f32; if widgets::slider(ui, "Escala", &mut f, 5.0..=200.0, 100.0, |v| format!("{v:.0} %")).changed() { *v = f as u32 } }
-                Resize::Longest(v) => { ui.horizontal(|ui| { widgets::muted(ui, "Lado más largo"); ui.add(egui::DragValue::new(v).range(8..=16000).suffix(" px")); }); }
-                Resize::Exact(a, b) => { ui.horizontal(|ui| { ui.add(egui::DragValue::new(a).range(1..=16000).suffix(" px")); ui.label("×"); ui.add(egui::DragValue::new(b).range(1..=16000).suffix(" px")); }); }
-            }
-            ui.add_space(10.0);
-            widgets::title(ui, "Acomodar");
-            ui.horizontal(|ui| {
-                if widgets::icon(ui, ic::ARROW_COUNTER_CLOCKWISE, "Girar a la izquierda", false).clicked() { t.turns = (t.turns + 3) % 4; t.crop = None }
-                if widgets::icon(ui, ic::ARROW_CLOCKWISE, "Girar a la derecha", false).clicked() { t.turns = (t.turns + 1) % 4; t.crop = None }
-                if widgets::icon(ui, ic::FLIP_HORIZONTAL, "Espejar", t.flip_h).clicked() { t.flip_h = !t.flip_h }
-                if widgets::icon(ui, ic::FLIP_VERTICAL, "Dar vuelta", t.flip_v).clicked() { t.flip_v = !t.flip_v }
-                if widgets::icon(ui, ic::CROP, if *cropping { "Listo" } else { "Recortar" }, *cropping).clicked() { *cropping = !*cropping }
-                if t.crop.is_some() && widgets::button(ui, "", "Sin recorte", Look::Ghost).clicked() { t.crop = None; *cropping = false }
-            });
-            ui.add_space(10.0);
-            widgets::title(ui, "Retocar");
-            let mut b = t.brightness as f32;
-            if widgets::slider(ui, "Brillo", &mut b, -100.0..=100.0, 0.0, |v| format!("{v:+.0}")).changed() { t.brightness = b as i32 }
-            widgets::slider(ui, "Contraste", &mut t.contrast, -60.0..=60.0, 0.0, |v| format!("{v:+.0}"));
-            let mut s = t.saturation * 100.0;
-            if widgets::slider(ui, "Saturación", &mut s, 0.0..=200.0, 100.0, |v| format!("{v:.0} %")).changed() { t.saturation = s / 100.0 }
-            widgets::slider(ui, "Nitidez", &mut t.sharpen, 0.0..=12.0, 0.0, |v| format!("{v:.0}"));
-            widgets::slider(ui, "Desenfoque", &mut t.blur, 0.0..=30.0, 0.0, |v| format!("{v:.0}"));
-            widgets::toggle(ui, &mut t.gray, "Blanco y negro");
-            widgets::toggle(ui, &mut t.invert, "Invertir colores");
-            widgets::toggle(ui, &mut t.no_white, "Quitar fondo blanco");
-            let tw = t.clone();
-            let (mut reset, mut all) = (false, false);
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                reset = tw != Tweaks::default() && widgets::button(ui, "", "Como estaba", Look::Ghost).clicked();
-                all = many && widgets::button(ui, ic::STACK, "Aplicar a todas", Look::Soft).on_hover_text("Copia tamaño, giro y retoques. El recorte queda sólo en esta.").clicked();
-            });
-            if reset {
-                it.tweaks = Tweaks::default();
-                *cropping = false;
-            }
-            if all {
-                for i in items.iter_mut().filter(|i| i.id != *at) {
-                    i.tweaks = Tweaks { crop: i.tweaks.crop.filter(|_| i.tweaks.turns == tw.turns), ..tw.clone() };
-                }
-            }
+            tone_ui(&mut app.conv, ui);
             ui.add_space(20.0);
         });
     });
     ui.float(egui::UiBuilder::new().max_rect(foot), |ui| {
         ui.painter().hline(r.x_range(), foot.top() - 8.0, Stroke::new(1.0, p.line));
-        let ready = app.conv.items.iter().filter(|i| i.full.is_some()).count();
-        let busy = app.conv.items.iter().any(|i| i.state == State::Working);
         let w = ui.available_width();
-        ui.horizontal(|ui| {
-            widgets::muted(ui, match &app.conv.out { None => "Se guardan junto a los originales".into(), Some(d) => format!("En {}", d.file_name().unwrap_or(d.as_os_str()).to_string_lossy()) });
-            if ui.add(egui::Label::new(egui::RichText::new("Cambiar").font(theme::strong(13.0)).color(p.blue)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                app.pick_folder(|app, _, d| app.conv.out = Some(d));
-            }
-        });
-        ui.add_enabled_ui(ready > 0 && !busy, |ui| {
-            let t = format!("Convertir {} a {}", if ready == 1 { "1 imagen".into() } else { format!("{ready} imágenes") }, app.conv.format.ext().to_uppercase());
-            if widgets::button_sized(ui, ic::SWAP, &t, Look::Primary, w).clicked() { run(app) }
+        goes_ui(app, ui);
+        ui.add_enabled_ui(app.conv.idle(), |ui| {
+            if widgets::button_sized(ui, ic::SWAP, &app.conv.promise(), Look::Primary, w).clicked() { run(app) }
             if widgets::button_sized(ui, ic::FILE_PDF, "Armar un PDF con todas", Look::Soft, w).clicked() { to_pdf(app, ui.ctx()) }
         });
     });
+}
+
+/// Formato, tamaño y orientación.
+fn shape_ui(c: &mut Convert, ui: &mut Ui) {
+    widgets::title(ui, "Convertir a");
+    formats(ui, &mut c.format);
+    widgets::muted(ui, c.format.hint());
+    if c.format.has_quality() { widgets::slider(ui, "Calidad", &mut c.quality, 10.0..=100.0, 85.0, |v| format!("{v:.0}")); }
+    let Convert { items, at, cropping, .. } = c;
+    let Some(it) = items.iter_mut().find(|i| i.id == *at) else { return };
+    let (w, h) = it.size;
+    let t = &mut it.tweaks;
+    ui.add_space(10.0);
+    widgets::title(ui, "Tamaño");
+    #[derive(PartialEq, Clone, Copy)]
+    enum M { Same, Pct, Side, Exact }
+    let mut m = match t.resize { Resize::None => M::Same, Resize::Percent(_) => M::Pct, Resize::Longest(_) => M::Side, Resize::Exact(..) => M::Exact };
+    if widgets::segmented(ui, "tamano", &mut m, &[(M::Same, "Igual"), (M::Pct, "%"), (M::Side, "Lado"), (M::Exact, "Exacto")]) {
+        t.resize = match m { M::Same => Resize::None, M::Pct => Resize::Percent(50), M::Side => Resize::Longest(1920.min(w.max(h)).max(16)), M::Exact => Resize::Exact(w.max(1), h.max(1)) };
+    }
+    match &mut t.resize {
+        Resize::None => {}
+        Resize::Percent(v) => { let mut f = *v as f32; if widgets::slider(ui, "Escala", &mut f, 5.0..=200.0, 100.0, |v| format!("{v:.0} %")).changed() { *v = f as u32 } }
+        Resize::Longest(v) => { ui.horizontal(|ui| { widgets::muted(ui, "Lado más largo"); ui.add(egui::DragValue::new(v).range(8..=16000).suffix(" px")); }); }
+        Resize::Exact(a, b) => { ui.horizontal(|ui| { ui.add(egui::DragValue::new(a).range(1..=16000).suffix(" px")); ui.label("×"); ui.add(egui::DragValue::new(b).range(1..=16000).suffix(" px")); }); }
+    }
+    ui.add_space(10.0);
+    widgets::title(ui, "Acomodar");
+    ui.horizontal(|ui| {
+        if widgets::icon(ui, ic::ARROW_COUNTER_CLOCKWISE, "Girar a la izquierda", false).clicked() { t.turns = (t.turns + 3) % 4; t.crop = None }
+        if widgets::icon(ui, ic::ARROW_CLOCKWISE, "Girar a la derecha", false).clicked() { t.turns = (t.turns + 1) % 4; t.crop = None }
+        if widgets::icon(ui, ic::FLIP_HORIZONTAL, "Espejar", t.flip_h).clicked() { t.flip_h = !t.flip_h }
+        if widgets::icon(ui, ic::FLIP_VERTICAL, "Dar vuelta", t.flip_v).clicked() { t.flip_v = !t.flip_v }
+        if widgets::icon(ui, ic::CROP, if *cropping { "Listo" } else { "Recortar" }, *cropping).clicked() { *cropping = !*cropping }
+        if t.crop.is_some() && widgets::button(ui, "", "Sin recorte", Look::Ghost).clicked() { t.crop = None; *cropping = false }
+    });
+}
+/// Colores y detalle.
+fn tone_ui(c: &mut Convert, ui: &mut Ui) {
+    let many = c.items.len() > 1;
+    let Convert { items, at, cropping, .. } = c;
+    let Some(it) = items.iter_mut().find(|i| i.id == *at) else { return };
+    let t = &mut it.tweaks;
+    widgets::title(ui, "Retocar");
+    let mut b = t.brightness as f32;
+    if widgets::slider(ui, "Brillo", &mut b, -100.0..=100.0, 0.0, |v| format!("{v:+.0}")).changed() { t.brightness = b as i32 }
+    widgets::slider(ui, "Contraste", &mut t.contrast, -60.0..=60.0, 0.0, |v| format!("{v:+.0}"));
+    let mut s = t.saturation * 100.0;
+    if widgets::slider(ui, "Saturación", &mut s, 0.0..=200.0, 100.0, |v| format!("{v:.0} %")).changed() { t.saturation = s / 100.0 }
+    widgets::slider(ui, "Nitidez", &mut t.sharpen, 0.0..=12.0, 0.0, |v| format!("{v:.0}"));
+    widgets::slider(ui, "Desenfoque", &mut t.blur, 0.0..=30.0, 0.0, |v| format!("{v:.0}"));
+    widgets::toggle(ui, &mut t.gray, "Blanco y negro");
+    widgets::toggle(ui, &mut t.invert, "Invertir colores");
+    widgets::toggle(ui, &mut t.no_white, "Quitar fondo blanco");
+    let tw = t.clone();
+    let (mut reset, mut all) = (false, false);
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        reset = tw != Tweaks::default() && widgets::button(ui, "", "Como estaba", Look::Ghost).clicked();
+        all = many && widgets::button(ui, ic::STACK, "Aplicar a todas", Look::Soft).on_hover_text("Copia tamaño, giro y retoques. El recorte queda sólo en esta.").clicked();
+    });
+    if reset {
+        it.tweaks = Tweaks::default();
+        *cropping = false;
+    }
+    if all {
+        for i in items.iter_mut().filter(|i| i.id != *at) {
+            i.tweaks = Tweaks { crop: i.tweaks.crop.filter(|_| i.tweaks.turns == tw.turns), ..tw.clone() };
+        }
+    }
 }
 
 fn formats(ui: &mut Ui, f: &mut Format) {
@@ -508,17 +722,21 @@ fn run(app: &mut App) {
     let total = work.len();
     let left = Arc::new(AtomicU32::new(total as u32));
     let bad = Arc::new(AtomicU32::new(0));
+    let prog = Arc::new(AtomicU32::new(0));
+    let ready = || app.conv.items.iter().filter(|i| i.full.is_some());
+    let (art, was) = (ready().map(|i| i.tex.clone()).take(9).collect(), ready().map(|i| i.ext.to_uppercase()).collect());
+    app.play(Show::new(Kind::Shoot, if total == 1 { "Convirtiendo la foto…" } else { "Convirtiendo las fotos…" }, format.ext().to_uppercase(), total).photos(art, was).progress(prog.clone()));
     // Pocas a la vez: cada imagen grande ocupa bastante memoria.
     let work = Arc::new(std::sync::Mutex::new(work.into_iter()));
     for _ in 0..rayon::current_num_threads().min(4).min(total) {
-        let (work, out, left, bad) = (work.clone(), out.clone(), left.clone(), bad.clone());
-        next(&app.jobs, work, format, q, out, left, bad, total);
+        let (work, out, left, bad, prog) = (work.clone(), out.clone(), left.clone(), bad.clone(), prog.clone());
+        next(&app.jobs, work, format, q, out, left, bad, prog, total);
     }
 }
 
 type Work = Arc<std::sync::Mutex<std::vec::IntoIter<(u64, String, PathBuf, Arc<DynamicImage>, Tweaks)>>>;
 #[allow(clippy::too_many_arguments)]
-fn next(jobs: &super::jobs::Jobs, work: Work, format: Format, q: u8, out: Option<PathBuf>, left: Arc<AtomicU32>, bad: Arc<AtomicU32>, total: usize) {
+fn next(jobs: &super::jobs::Jobs, work: Work, format: Format, q: u8, out: Option<PathBuf>, left: Arc<AtomicU32>, bad: Arc<AtomicU32>, prog: Arc<AtomicU32>, total: usize) {
     let Some((id, name, dir, img, tw)) = work.lock().unwrap().next() else { return };
     jobs.run(move || {
         let dest = out.clone().unwrap_or(dir);
@@ -533,14 +751,16 @@ fn next(jobs: &super::jobs::Jobs, work: Work, format: Format, q: u8, out: Option
             let mut last = None;
             let st = match r {
                 Ok((p, n)) => { last = Some(p.clone()); State::Done(p, n) }
-                Err(e) => { bad.fetch_add(1, Ordering::Relaxed); app.failed(format!("{name}: {e}")); State::Ready }
+                Err(e) => { bad.fetch_add(1, Ordering::Relaxed); app.warn(format!("{name}: {e}")); State::Ready }
             };
             if let Some(it) = app.conv.items.iter_mut().find(|i| i.id == id) { it.state = st }
-            if left.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let rest = left.fetch_sub(1, Ordering::Relaxed) - 1;
+            prog.store((total as u32 - rest) * 1000 / total as u32, Ordering::Relaxed);
+            if rest == 0 {
                 let good = total as u32 - bad.load(Ordering::Relaxed);
-                if good > 0 { app.done(ctx, if good == 1 { "Imagen convertida".into() } else { format!("{good} imágenes convertidas") }, last) }
+                if good > 0 { app.done(ctx, if good == 1 { "Imagen convertida".into() } else { format!("{good} imágenes convertidas") }, last) } else { app.failed("No pude convertir ninguna".into()) }
             }
-            next(&app.jobs, work, format, q, out, left, bad, total);
+            next(&app.jobs, work, format, q, out, left, bad, prog, total);
         })
     });
 }
@@ -548,15 +768,16 @@ fn next(jobs: &super::jobs::Jobs, work: Work, format: Format, q: u8, out: Option
 fn to_pdf(app: &mut App, _: &egui::Context) {
     let q = app.conv.quality as u8;
     let list: Vec<_> = app.conv.items.iter().filter_map(|i| Some((i.name.clone(), i.full.clone()?, i.tweaks.clone()))).collect();
-    app.busy = Some(("Armando el PDF…".into(), None));
+    let art = app.conv.items.iter().filter(|i| i.full.is_some()).map(|i| i.tex.clone()).take(9).collect();
+    app.play(Show::new(Kind::Eat, "Armando el PDF…", "PDF", list.len()).photos(art, vec![]));
     app.jobs.run(move || {
         use rayon::prelude::*;
         let name = list[0].0.clone();
         let r: Res<Vec<Asset>> = list.into_par_iter().map(|(n, i, t)| import::from_image(n, &t.apply(&i, None), q.max(60))).collect();
         Box::new(move |app: &mut App, ctx: &egui::Context| {
-            app.busy = None;
             match r {
                 Ok(a) => {
+                    app.quiet();
                     let mut d = Doc::new(name);
                     for x in a { let id = d.add_asset(x); let p = d.image_page(id); d.pages.push(p) }
                     app.open_doc(ctx, d);
