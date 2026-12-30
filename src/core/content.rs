@@ -912,6 +912,27 @@ impl PageContent {
         bounds(&[m.at(0.0, lo), m.at(tx, lo), m.at(tx, hi), m.at(0.0, hi)], 0.0)
     }
 
+    /// De qué lado se apoya un renglón: 0 la izquierda, 0,5 el centro y 1 la derecha. Lo dicen los que comparten su borde.
+    pub fn side(&self, obj: usize) -> f32 {
+        let Some(Obj { kind: ObjKind::Text { angle, size, .. }, rect, .. }) = self.objects.get(obj) else { return 0.0 };
+        if angle.abs() > 0.5 { return 0.0 }
+        let at = |r: &[f32; 4], a: f32| r[0] + r[2] * a;
+        let others = self.objects.iter().enumerate().filter(|(i, o)| *i != obj && matches!(o.kind, ObjKind::Text { .. })).map(|(_, o)| o.rect);
+        let [x0, y0, x1, y1] = self.geom.bbox;
+        let page = [0.0, 0.0, if self.geom.rotate % 180 == 0 { x1 - x0 } else { y1 - y0 } as f32, 0.0];
+        let votes = |a: f32| others.clone().chain((a == 0.5).then_some(page)).filter(|r| (at(r, a) - at(rect, a)).abs() < (size * 0.06).clamp(0.3, 1.2)).count();
+        // Ante la duda, la izquierda: un párrafo justificado coincide en todo.
+        [0.5, 1.0].into_iter().fold((0.0, votes(0.0)), |best, a| { let n = votes(a); if n > best.1 { (a, n) } else { best } }).0
+    }
+
+    /// El mismo renglón con otro texto. El lado donde se apoya queda en su lugar, aunque esté girado.
+    pub fn reworded(&self, e: &ObjEdit, text: &str) -> ObjEdit {
+        let new = ObjEdit { text: Some(text.into()), ..e.clone() };
+        let less = (self.natural(e)[2] - self.natural(&new)[2]) * e.s.0;
+        let (k, (s, c)) = ((self.side(e.obj) - 0.5) * less, e.angle.to_radians().sin_cos());
+        ObjEdit { d: (e.d.0 + less / 2.0 + k * c, e.d.1 + k * s), ..new }
+    }
+
     /// Cambio de lugar, tamaño y giro de un objeto, en el espacio de usuario de la página.
     fn shift(&self, e: &ObjEdit) -> Mat {
         let from = self.natural(e);

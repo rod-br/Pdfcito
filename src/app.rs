@@ -12,7 +12,7 @@ use crate::ui::jobs::Jobs;
 use crate::ui::moves::{Flight, Reveal};
 use crate::ui::stage::{End, Gift, Kind, Show};
 use crate::ui::fx::{back, part};
-use crate::ui::theme::{self, Fonts, pal};
+use crate::ui::theme::{self, Fonts, mix, pal};
 use crate::ui::widgets::{self, Float, Room, ease, spring};
 use crate::ui::{dialogs, home, picker};
 use eframe::egui::{self, Align2, Id, Key, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
@@ -42,6 +42,8 @@ pub enum Intent {
 }
 
 pub struct Toast {
+    /// Número de aviso: el momento en que nació se corre mientras alguien lo mira.
+    n: u64,
     text: String,
     good: bool,
     born: f64,
@@ -116,7 +118,8 @@ impl App {
     pub fn quiet(&mut self) { if let Some(s) = &mut self.busy { s.finish(End::Quiet) } }
     pub fn celebrate(&mut self, ctx: &egui::Context) { self.party = Some(ctx.input(|i| i.time)) }
     pub fn toast(&mut self, text: String, good: bool, file: Option<PathBuf>, gift: Option<Gift>) {
-        self.toasts.push(Toast { text, good, born: -1.0, file, gift });
+        let n = self.toasts.last().map_or(0, |t| t.n + 1);
+        self.toasts.push(Toast { n, text, good, born: -1.0, file, gift });
     }
     pub fn save_settings(&mut self) {
         self.settings_dirty = true;
@@ -502,15 +505,15 @@ impl App {
         }
         for t in &mut self.toasts { if t.born < 0.0 { t.born = now } }
         let mid = r.center().x + if widgets::room(ui.ctx()) == Room::Small { 0.0 } else { 39.0 };
-        for (i, t) in self.toasts.iter_mut().enumerate().rev() {
+        for t in self.toasts.iter_mut().rev() {
             let life = if t.good { 5.0 } else { 8.0 };
             let age = (now - t.born) as f32;
             // Si trae un archivo volando, el aviso se abre justo para recibirlo.
             let wait = if t.gift.is_some() { 0.16 } else { 0.0 };
             let (a, k) = if theme::calm() { (1.0, 1.0) } else { let u = part(age, wait, wait + 0.34); (part(age, wait, wait + 0.16).min(1.0 - part(age, life - 0.22, life)), back(u)) };
-            let id = Id::unique(("aviso", (t.born * 1000.0) as i64, i));
+            let id = Id::unique(("aviso", t.n));
             let mut slot = None;
-            let area = egui::Area::new(id).order(egui::Order::Tooltip).fixed_pos(pos2(mid, y - (1.0 - k) * 40.0 - 26.0 * part(age, life - 0.22, life))).pivot(Align2::CENTER_TOP).show(ui.ctx(), |ui| {
+            let area = egui::Area::new(id).order(egui::Order::Tooltip).sense(Sense::click()).fixed_pos(pos2(mid, y - (1.0 - k) * 40.0 - 26.0 * part(age, life - 0.22, life))).pivot(Align2::CENTER_TOP).show(ui.ctx(), |ui| {
                 ui.set_opacity(a);
                 widgets::card().inner_margin(egui::Margin::symmetric(14, 11)).shadow(theme::shadow(26, 8, 0.2)).show(ui, |ui| {
                     ui.set_max_width((r.width() - 60.0).min(430.0));
@@ -549,8 +552,28 @@ impl App {
                 q.set_opacity(1.0 - part(age, life - 0.22, life));
                 g.paint(&q, slot, age);
             }
-            if area.response.contains_pointer() && a > 0.9 { t.born = now - (wait + 0.6) as f64 }
-            y += area.response.rect.height() + 10.0;
+            // Con el puntero encima se queda; un clic, o la cruz que asoma en la esquina, lo despide.
+            let (leaving, card) = (age > life - 0.22, area.response.rect);
+            let corner = card.right_top() + vec2(-4.0, 4.0);
+            let near = |id: Id| ui.data(|d| d.get_temp::<bool>(id)) == Some(true) && ui.input(|i| i.pointer.hover_pos()).is_some_and(|m| m.distance(corner) < 13.0);
+            let over = (area.response.contains_pointer() || near(id)) && !leaving;
+            ui.data_mut(|d| d.insert_temp(id, over));
+            let h = spring(ui.ctx(), id.with("cruz"), over as u8 as f32, 24.0, 0.2);
+            let mut shut = area.response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            if h > 0.05 {
+                let x = egui::Area::new(id.with("x")).order(egui::Order::Tooltip).fixed_pos(corner).pivot(Align2::CENTER_CENTER).constrain(false).show(ui.ctx(), |ui| {
+                    ui.set_opacity(a);
+                    let r = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click()).1;
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Cerrar el aviso"));
+                    ui.painter().circle(corner, 12.0 * h, mix(p.surface, p.hover, r.hovered() as u8 as f32), Stroke::new(1.0, p.line));
+                    ui.painter().text(corner, Align2::CENTER_CENTER, ic::X, theme::strong(12.0 * h.min(1.0)), p.ink);
+                    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                });
+                ui.ctx().move_to_top(x.response.layer_id);
+                shut |= x.inner;
+            }
+            if shut { t.born = now - (life - 0.22) as f64 } else if over && a > 0.9 { t.born = now - (wait + 0.6) as f64 }
+            y += card.height() + 10.0;
         }
         if self.toasts.iter().any(|t| now - t.born < 1.4 || now - t.born > 4.6) { ui.ctx().request_repaint() } else if !self.toasts.is_empty() { ui.ctx().request_repaint_after_secs(0.1) }
         self.toasts.retain(|t| now - t.born < if t.good { 5.0 } else { 8.0 });

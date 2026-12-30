@@ -28,6 +28,11 @@ impl Line {
     }
 }
 
+/// Alineación de un renglón según de qué lado se apoya.
+fn align(side: f32) -> (egui::Align, Align) {
+    if side == 0.0 { (egui::Align::LEFT, Align::Left) } else if side == 1.0 { (egui::Align::RIGHT, Align::Right) } else { (egui::Align::Center, Align::Center) }
+}
+
 impl Canvas {
     fn line(&self, p: &Page, s: Sel) -> Option<Line> {
         let line = match s {
@@ -121,15 +126,18 @@ impl Canvas {
                 let asc = g.rows.first().and_then(|r| r.glyphs.first()).map_or(size * 0.8, |g| g.pos.y);
                 let mid = tf.to(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
                 let top = mid + vec2(-r[2] / 2.0, o.ascent * l.k.1 - r[3] / 2.0) * tf.k - vec2(0.0, asc);
-                let w = fonts::width(&fonts::face(&key), size, text) + size * 1.5;
-                let rect = Rect::from_min_size(top, vec2(w.max(r[2] * tf.k + 8.0), g.size().y));
+                let w = (fonts::width(&fonts::face(&key), size, text) + size * 1.5).max(r[2] * tf.k + 8.0);
+                // Crece para el lado libre: un precio de una columna sigue alineado con los demás.
+                let side = l.pc.side(l.edit.obj);
+                let rect = Rect::from_min_size(top + vec2(side * (r[2] * tf.k - w), 0.0), vec2(w, g.size().y));
+                let al = align(side).0;
                 // Mientras se prepara la hoja sin este renglón se sigue viendo el de verdad.
                 let ready = matches!(sel, Sel::El(_)) || self.lift.as_ref().is_some_and(|l| l.show);
                 if !ready && self.lift.as_ref().is_some_and(|l| self.bad.contains(&l.hash)) { ui.painter().rect_filled(rect.expand(3.0), 3, Color32::WHITE); }
                 ring(ui, rect);
                 let col = rgb(l.edit.color.unwrap_or(o.color));
                 let same = !ready && l.edit.text.as_deref().unwrap_or_default() == text.as_str();
-                ui.put(rect, egui::TextEdit::singleline(text).id(edit_id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_width(rect.width()).font(font).text_color(if same { Color32::TRANSPARENT } else { col }))
+                ui.put(rect, egui::TextEdit::singleline(text).id(edit_id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_width(rect.width()).align(Align2([al, egui::Align::TOP])).font(font).text_color(if same { Color32::TRANSPARENT } else { col }))
             }
         };
         if std::mem::take(&mut self.typing_focus) {
@@ -176,15 +184,15 @@ impl Canvas {
         } else if !l.pc.can_encode(l.edit.obj, text) {
             self.convert(doc, i, s, Some(text));
         } else {
-            let new = ObjEdit { text: Some(text.into()), ..l.edit.clone() };
+            let new = l.pc.reworded(&l.edit, text);
             let n = l.pc.natural(&new);
             match s {
-                Sel::Obj(o) => doc.pages[i].edit_mut(o).text = Some(text.into()),
+                Sel::Obj(o) => *doc.pages[i].edit_mut(o) = new,
                 Sel::El(id) => {
                     let Some(e) = doc.pages[i].elements.iter_mut().find(|e| e.id == id) else { return };
-                    // El principio del renglón queda donde estaba, aunque esté girado.
+                    // El lado donde se apoya queda donde estaba, aunque esté girado.
                     let w = n[2] * l.k.0;
-                    let d = turn(vec2((w - l.rect[2]) / 2.0, 0.0), l.angle.to_radians());
+                    let d = turn(vec2((w - l.rect[2]) * (0.5 - l.pc.side(l.edit.obj)), 0.0), l.angle.to_radians());
                     e.rect = [l.rect[0] + d.x - (w - l.rect[2]) / 2.0, l.rect[1] + d.y, w, l.rect[3]];
                     e.kind = match &e.kind { Kind::Object { src, index, .. } => Kind::Object { src: *src, index: *index, edit: Box::new(new) }, k => k.clone() };
                 }
@@ -197,14 +205,15 @@ impl Canvas {
         let o = l.obj();
         let ObjKind::Text { text, font, size, angle } = &o.kind else { return };
         let text = new.map(str::to_string).or(l.edit.text.clone()).unwrap_or(text.trim_end().into());
-        let style = TextStyle { font: fonts::similar(font), size: size * l.k.1, color: l.edit.color.unwrap_or(o.color), ..Default::default() };
+        let side = l.pc.side(l.edit.obj);
+        let style = TextStyle { font: fonts::similar(font), size: size * l.k.1, color: l.edit.color.unwrap_or(o.color), align: align(side).1, ..Default::default() };
         let face = fonts::face(&style.font);
         let (w, h) = (fonts::width(&face, style.size, &text) + 2.0, style.size * style.line);
         let from = middle(l.rect);
         // Se apoya en el mismo renglón base; si venía torcido, comparte el centro.
         let c = if angle.abs() < 0.5 {
             let base = (h - (face.ascent - face.descent) * style.size) / 2.0 + face.ascent * style.size;
-            vec2(l.rect[0] + w / 2.0, l.rect[1] + o.ascent * l.k.1 - base + h / 2.0)
+            vec2(l.rect[0] + side * l.rect[2] + (0.5 - side) * w, l.rect[1] + o.ascent * l.k.1 - base + h / 2.0)
         } else {
             from
         };

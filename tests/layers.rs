@@ -227,6 +227,46 @@ fn split_fonts_make_one_word() {
     assert_eq!(words(&out), [("Cuerda rueda".to_string(), 137.0)]);
 }
 
+/// Cambiar un texto respeta su columna: los precios siguen alineados a la derecha y el título, centrado.
+#[test]
+fn rewriting_keeps_the_alignment() {
+    let mut d = Document::with_version("1.7");
+    let font = d.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier", "Encoding" => "WinAnsiEncoding" });
+    // Courier: cada letra mide 6 puntos en cuerpo 10. La hoja mide 400.
+    let line = |x: i32, y: i32, t: &str| format!("BT /F1 10 Tf {x} {y} Td ({t}) Tj ET ");
+    let body = [
+        line(200 - 15, 380, "Carta"), line(200 - 21, 360, "de hoy."),
+        line(40, 300, "Rabas"), line(300 - 24, 300, "9800"), line(40, 280, "Pan"), line(300 - 18, 280, "120"), line(40, 260, "Surubi"), line(300 - 30, 260, "12500"),
+        line(40, 200, "uno dos tres"), line(40, 190, "cuatro cinco"), line(40, 180, "seis siete.."),
+    ];
+    let body = d.add_object(Stream::new(Dictionary::new(), body.concat().into_bytes()));
+    let tree = d.new_object_id();
+    let page = d.add_object(dictionary! {
+        "Type" => "Page", "Parent" => tree, "MediaBox" => vec![0.into(), 0.into(), 400.into(), 400.into()], "Contents" => body,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } }
+    });
+    d.objects.insert(tree, dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into());
+    let root = d.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    d.trailer.set("Root", root);
+    let mut out = vec![];
+    d.save_to(&mut out).unwrap();
+    let pc = objects(&reopen(out), 0);
+    for (t, side) in [("Carta", 0.5), ("Rabas", 0.0), ("9800", 1.0), ("120", 1.0), ("12500", 1.0), ("cuatro cinco", 0.0)] {
+        let i = find(&pc, t);
+        let r = pc.objects[i].rect;
+        assert_eq!(pc.side(i), side, "{t}");
+        for turn in [0.0, 90.0] {
+            let e = pc.reworded(&ObjEdit { angle: turn, ..ObjEdit::new(i) }, "10500 largo");
+            let n = e.apply(pc.natural(&e));
+            assert!((n[2] - 66.0).abs() < 0.1);
+            // El punto de apoyo, antes y después, medido desde el centro de cada caja.
+            let hold = |r: [f32; 4]| { let k = (side - 0.5) * r[2]; let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0); if turn == 0.0 { (x + k, y) } else { (x, y + k) } };
+            let (a, b) = (hold(r), hold(n));
+            assert!((a.0 - b.0).abs() < 0.1 && (a.1 - b.1).abs() < 0.1, "{t} girado {turn}: {a:?} {b:?}");
+        }
+    }
+}
+
 /// Un texto cambiado por otro más largo ocupa más lugar y se ve entero, aunque el original estuviera en un recorte justo.
 #[test]
 fn longer_text_grows_out_of_its_clip() {

@@ -432,8 +432,9 @@ pub fn number(ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclu
         ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
         ui.spacing_mut().button_padding = vec2(2.0, 2.0);
-        let speed = ((range.end() - range.start()) / 600.0).clamp(0.05, 1.0);
-        ui.put(inner, egui::DragValue::new(v).speed(speed).max_decimals(1).custom_formatter(|v, _| short(v as f32)).suffix(unit).range(range)).changed()
+        // Los porcentajes van enteros y se recorren en un gesto corto.
+        let (speed, decimals) = if unit.contains('%') { (0.7, 0) } else { (((range.end() - range.start()) / 600.0).clamp(0.05, 1.0), 1) };
+        ui.put(inner, egui::DragValue::new(v).speed(speed).max_decimals(decimals).custom_formatter(|v, _| short(v as f32)).suffix(unit).range(range)).changed()
     })
 }
 
