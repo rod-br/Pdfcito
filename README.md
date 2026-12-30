@@ -85,7 +85,7 @@ No hace falta crear nada: abrís, tocás y exportás. Si querés llevarte el tra
 
 Cada compilación deja los ejecutables de Linux y Windows en la pestaña **Actions**. Es un solo archivo, con las fuentes adentro.
 
-Para compilarlo vos, con [Rust](https://rustup.rs):
+Para compilarlo vos hacen falta [Rust](https://rustup.rs) y [NASM](https://nasm.us) (`sudo apt install nasm` o `winget install nasm`, con su carpeta en el PATH):
 
 ```sh
 git clone https://github.com/rod-br/Pdfcito
