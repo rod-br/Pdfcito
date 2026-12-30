@@ -9,7 +9,7 @@ use crate::ui::jobs::Jobs;
 use crate::ui::mascot::{self, Mood};
 use crate::ui::theme::{self, Fonts, pal};
 use crate::ui::widgets::{self, Float, ease, spring};
-use crate::ui::{dialogs, home};
+use crate::ui::{dialogs, home, picker};
 use eframe::egui::{self, Align2, Id, Key, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use egui_phosphor::regular as ic;
 use std::path::PathBuf;
@@ -518,6 +518,7 @@ impl eframe::App for App {
         self.drop_overlay(ui);
         self.busy_overlay(ui);
         self.toasts(ui);
+        picker::overlay(&ctx);
         self.autosave(false);
         if std::mem::take(&mut self.settings_dirty) {
             if let Err(e) = self.set.save() { self.failed(e) }

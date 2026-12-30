@@ -314,6 +314,23 @@ impl Font {
     fn width(&self, c: u32) -> f64 {
         self.widths.get(&c).copied().unwrap_or(self.dw)
     }
+    /// Avance de un renglón con el estado `st`, y lo que dice.
+    fn read(&self, parts: &[Object], [fs, tc, tw, tz, ..]: [f64; 6]) -> (f64, String) {
+        let (mut tx, mut text) = (0.0, String::new());
+        for p in parts {
+            if let Ok(v) = p.as_float_f64() {
+                tx -= v / 1000.0 * fs * tz;
+                if v < -180.0 && !text.is_empty() && !text.ends_with(' ') { text.push(' ') }
+            } else if let Ok(s) = p.as_str() {
+                for c in self.codes(s) {
+                    let space = if c == 32 && !self.two { tw } else { 0.0 };
+                    tx += (self.width(c) / 1000.0 * fs + tc + space) * tz;
+                    if let Some(u) = self.uni.get(&c) { text.push_str(u) }
+                }
+            }
+        }
+        (tx, text)
+    }
 }
 
 #[derive(Clone)]
@@ -702,22 +719,10 @@ impl PageContent {
                         Some(s) => { single = [s.clone()]; &single }
                         None => continue,
                     };
-                    let (mut tx, mut text) = (0.0, String::new());
-                    for p in parts {
-                        if let Ok(v) = p.as_float_f64() {
-                            tx -= v / 1000.0 * gs.fs * gs.tz;
-                            if v < -180.0 && !text.is_empty() && !text.ends_with(' ') { text.push(' ') }
-                        } else if let Ok(s) = p.as_str() {
-                            for c in font.codes(s) {
-                                let space = if c == 32 && !font.two { gs.tw } else { 0.0 };
-                                tx += (font.width(c) / 1000.0 * gs.fs + gs.tc + space) * gs.tz;
-                                if let Some(u) = font.uni.get(&c) { text.push_str(u) }
-                            }
-                        }
-                    }
+                    let st = [gs.fs, gs.tc, gs.tw, gs.tz, gs.tr, gs.ts];
+                    let (tx, text) = font.read(parts, st);
                     self.shows.insert(i, Show {
-                        tm, ctm: gs.ctm, font: gs.font.clone(),
-                        st: [gs.fs, gs.tc, gs.tw, gs.tz, gs.tr, gs.ts], adv: tx,
+                        tm, ctm: gs.ctm, font: gs.font.clone(), st, adv: tx,
                         fill: gs.fill_ops.clone(), stroke: gs.stroke_ops.clone(), at: gs.at,
                     });
                     let m = tm.then(gs.ctm).then(base);
@@ -869,10 +874,22 @@ impl PageContent {
         chain.into_iter().rev().flatten().collect()
     }
 
+    /// Caja de un objeto en su lugar de origen, contando el texto nuevo si lo tiene.
+    pub fn natural(&self, e: &ObjEdit) -> [f32; 4] {
+        let Some(o) = self.objects.get(e.obj) else { return [0.0; 4] };
+        let (Some(t), Some(s)) = (&e.text, o.ops.first().and_then(|i| self.shows.get(i))) else { return o.rect };
+        let (Some(font), Some(parts)) = (self.fonts.get(&s.font), self.encode(&s.font, t)) else { return o.rect };
+        let tx = font.read(&parts, s.st).0;
+        let m = s.tm.then(s.ctm).then(self.geom.to_base);
+        let (lo, hi) = (s.st[5] + font.desc * s.st[0], s.st[5] + font.asc * s.st[0]);
+        bounds(&[m.at(0.0, lo), m.at(tx, lo), m.at(tx, hi), m.at(0.0, hi)], 0.0)
+    }
+
     /// Cambio de lugar, tamaño y giro de un objeto, en el espacio de usuario de la página.
-    fn shift(&self, o: &Obj, e: &ObjEdit) -> Mat {
-        let (x, y) = (o.rect[0] as f64, o.rect[1] as f64);
-        let r = e.apply(o.rect).map(|v| v as f64);
+    fn shift(&self, e: &ObjEdit) -> Mat {
+        let from = self.natural(e);
+        let (x, y) = (from[0] as f64, from[1] as f64);
+        let r = e.apply(from).map(|v| v as f64);
         let m = Mat::translate(-x, -y).then(Mat::scale(e.s.0 as f64, e.s.1 as f64)).then(Mat::translate(r[0], r[1]));
         let m = if e.angle == 0.0 { m } else { m.then(Mat::rotate(e.angle as f64, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)) };
         let b = self.geom.to_base;
@@ -917,17 +934,18 @@ impl PageContent {
     /// Dibuja un objeto partiendo de la hoja limpia: lleva consigo su recorte, sus colores y su estado.
     fn draw(&self, o: &Obj, e: &ObjEdit, own: &mut Dictionary) -> Res<Vec<Operation>> {
         let mut out = vec![op("q", &[])];
-        if e.moved() { out.push(self.shift(o, e).op()) }
+        if e.moved() { out.push(self.shift(e).op()) }
         let lines: Vec<usize> = o.ops.iter().copied().filter(|i| self.shows.contains_key(i)).collect();
         if lines.is_empty() {
             out.extend(self.replay(o.at, false));
             out.extend(self.paint(o, e, own));
             out.extend(o.ops.iter().map(|i| self.ops[*i].clone()));
         }
-        // Un texto nuevo va entero en el primer renglón.
+        // Un texto nuevo va entero en el primer renglón, y el recorte del viejo ya no lo corta.
+        let free = |o: &Operation| e.text.is_some() && matches!(o.operator.as_str(), "W" | "W*");
         for i in lines.into_iter().take(if e.text.is_some() { 1 } else { usize::MAX }) {
             out.push(op("q", &[]));
-            out.extend(self.replay(self.shows[&i].at, false));
+            out.extend(self.replay(self.shows[&i].at, false).into_iter().filter(|o| !free(o)));
             out.extend(self.paint(o, e, own));
             out.extend(self.write(i, e)?);
             out.push(op("Q", &[]));
@@ -953,10 +971,10 @@ impl PageContent {
         Ok((ops, res))
     }
 
-    /// ¿Hay que sacarlo de su recorte para moverlo? Si no, desaparecería al salir de él.
+    /// ¿Hay que sacarlo de su recorte? Si no, al moverlo o alargarlo se perdería lo que sale de él.
     fn trapped(&self, o: &Obj, e: &ObjEdit) -> bool {
-        if !o.clip.any || !e.moved() { return false }
-        let [x, y, w, h] = e.apply(o.rect);
+        if !o.clip.any || !(e.moved() || e.text.is_some()) { return false }
+        let [x, y, w, h] = e.apply(self.natural(e));
         let (s, c) = e.angle.to_radians().sin_cos();
         let (tw, th) = (w.abs() * c.abs() + h.abs() * s.abs(), w.abs() * s.abs() + h.abs() * c.abs());
         o.cut || !o.clip.boxy || !o.clip.holds([x + (w - tw) / 2.0, y + (h - th) / 2.0, tw, th])
@@ -1047,7 +1065,7 @@ impl PageContent {
                     if first { far.extend(self.draw(obj, e, &mut own)?) }
                 } else if !e.gone() && (e.text.is_none() || first) {
                     after.push(op("q", &[]));
-                    if e.moved() { after.push(s.ctm.then(self.shift(obj, e)).then(s.ctm.inv()).op()) }
+                    if e.moved() { after.push(s.ctm.then(self.shift(e)).then(s.ctm.inv()).op()) }
                     after.extend(s.fill.iter().chain(&s.stroke).cloned());
                     after.extend(self.paint(obj, e, &mut own));
                     after.extend(self.write(i, e)?);
@@ -1062,7 +1080,7 @@ impl PageContent {
                 } else if !e.gone() {
                     let m = self.ctms[&i];
                     out.push(op("q", &[]));
-                    if e.moved() { out.push(m.then(self.shift(obj, e)).then(m.inv()).op()) }
+                    if e.moved() { out.push(m.then(self.shift(e)).then(m.inv()).op()) }
                     out.extend(self.paint(obj, e, &mut own));
                     out.extend(self.ops[i..=end].iter().cloned());
                     out.push(op("Q", &[]));

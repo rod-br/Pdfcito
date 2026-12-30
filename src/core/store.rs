@@ -123,10 +123,15 @@ pub struct Settings {
     pub signatures: Vec<Signature>,
     pub last_dir: Option<PathBuf>,
     pub calm: bool,
+    /// Ancho del panel del editor y qué parte ocupan las propiedades.
+    pub panel: f32,
+    pub split: f32,
+    /// Pdfcito acompaña mientras se edita.
+    pub buddy: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: false, recents: vec![], signatures: vec![], last_dir: None, calm: false }
+        Self { dark: false, recents: vec![], signatures: vec![], last_dir: None, calm: false, panel: 292.0, split: 0.5, buddy: true }
     }
 }
 

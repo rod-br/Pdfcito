@@ -1,5 +1,5 @@
 //! Ventanas que piden algo: exportar, firmar, numerar, contraseñas y ajustes.
-use super::canvas;
+use super::draw;
 use super::editor::parse_ranges;
 use super::theme::{self, mix, pal};
 use super::widgets::{self, Look, spring};
@@ -439,7 +439,7 @@ fn sign_ui(app: &mut App, ui: &mut Ui, s: &mut SignState) -> Do {
             }
             for (st, sp) in s.strokes.iter().zip(&s.speed) {
                 let pts = with_pressure(st, sp);
-                canvas::ink(ui.painter(), pts.iter().map(|q| (r.min + vec2(q[0], q[1]), 2.6 * q[2])), widgets::rgb(s.color));
+                draw::ink(ui.painter(), pts.iter().map(|q| (r.min + vec2(q[0], q[1]), 2.6 * q[2])), widgets::rgb(s.color));
             }
             ui.horizontal(|ui| {
                 for c in [[28, 52, 140], [24, 26, 32], [190, 35, 30]] { ink_dot(ui, c, &mut s.color) }
@@ -511,7 +511,7 @@ fn ink_dot(ui: &mut Ui, c: Rgb, v: &mut Rgb) {
 }
 
 fn with_pressure(s: &[[f32; 2]], v: &[f32]) -> Vec<[f32; 3]> {
-    let pts = canvas::smooth(s);
+    let pts = draw::smooth(s);
     let n = pts.len().max(2) - 1;
     pts.into_iter().enumerate().map(|(i, q)| {
         let t = i as f32 / n as f32 * (v.len().max(1) - 1) as f32;
@@ -544,7 +544,7 @@ fn preview(ui: &Ui, s: &Signature, r: Rect, i: usize, app: &mut App) {
         Signature::Ink { strokes, aspect, color } => {
             let (w, h) = if r.width() / r.height() > *aspect { (r.height() * aspect, r.height()) } else { (r.width(), r.width() / aspect) };
             let b = Rect::from_center_size(r.center(), vec2(w, h));
-            for st in strokes.iter() { canvas::ink(ui.painter(), st.iter().map(|q| (b.min + vec2(q[0] * w, q[1] * h), 1.6 * q[2])), widgets::rgb(*color)) }
+            for st in strokes.iter() { draw::ink(ui.painter(), st.iter().map(|q| (b.min + vec2(q[0] * w, q[1] * h), 1.6 * q[2])), widgets::rgb(*color)) }
         }
         Signature::Typed { text, font, color } => {
             let g = ui.painter().layout_no_wrap(text.clone(), egui::FontId::new(24.0, egui::FontFamily::Name(font.as_str().into())), widgets::rgb(*color));

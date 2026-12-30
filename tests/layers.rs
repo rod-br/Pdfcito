@@ -167,6 +167,45 @@ fn text_moves_out_of_a_tight_clip() {
     assert!((a.0 - b.0).abs() < 1.0 && (a.1 - b.1).abs() < 1.0, "{a:?} {b:?}");
 }
 
+/// Un texto cambiado por otro más largo ocupa más lugar y se ve entero, aunque el original estuviera en un recorte justo.
+#[test]
+fn longer_text_grows_out_of_its_clip() {
+    let mut d = Document::with_version("1.7");
+    let font = d.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let body = d.add_object(Stream::new(Dictionary::new(), b"q 48 214 60 22 re W n BT /F1 18 Tf 50 220 Td (Corto) Tj ET Q".to_vec()));
+    let tree = d.new_object_id();
+    let page = d.add_object(dictionary! {
+        "Type" => "Page", "Parent" => tree, "MediaBox" => vec![0.into(), 0.into(), 400.into(), 400.into()], "Contents" => body,
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } }
+    });
+    d.objects.insert(tree, dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into());
+    let root = d.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    d.trailer.set("Root", root);
+    let mut out = vec![];
+    d.save_to(&mut out).unwrap();
+    let mut d = reopen(out);
+    let pc = objects(&d, 0);
+    let was = pc.objects[0].rect;
+    let e = ObjEdit { text: Some("Bastante más largo".into()), ..ObjEdit::new(0) };
+    let r = pc.natural(&e);
+    assert!(r[2] > was[2] * 2.5 && (r[0] - was[0]).abs() < 0.5 && (r[3] - was[3]).abs() < 0.5, "{was:?} {r:?}");
+    // Tinta más a la derecha que el recorte original.
+    let ink = |i: &RgbaImage| i.enumerate_pixels().filter(|(x, _, p)| *x as f32 > was[0] + was[2] + 20.0 && p.0[0] < 128).count();
+    assert_eq!(ink(&view(&d)), 0);
+    d.pages[0].edits = vec![e.clone()];
+    let put = ink(&view(&d));
+    assert!(put > 120, "en su lugar: {put}");
+    // Suelto, como capa, tampoco se corta.
+    let PageKind::Pdf { src, index } = d.pages[0].kind else { panic!() };
+    d.pages[0].edits = vec![ObjEdit { delete: true, ..ObjEdit::new(0) }];
+    d.pages[0].elements = vec![el(9, r, Kind::Object { src, index, edit: Box::new(e) })];
+    let loose = ink(&view(&d));
+    assert!(loose.abs_diff(put) < put / 5, "suelto: {loose}, en su lugar: {put}");
+    let img = render::layer(&d, &d.pages[0].elements[0], 2.0, 0.0).unwrap();
+    let edge = (0..img.height()).filter(|y| img.get_pixel(img.width() - 1, *y).0[3] > 0).count();
+    assert!(edge < img.height() as usize / 2, "la muestra de la capa llega hasta el final del texto");
+}
+
 #[test]
 fn object_opacity_and_blend() {
     let mut d = layered();
@@ -238,6 +277,63 @@ fn groups_and_tidy() {
     assert_eq!(order, [(4, 0, true), (1, 7, false), (3, 7, false), (2, 0, false), (5, 0, false), (6, 0, false)]);
     assert_eq!((p.groups.len(), p.below()), (1, 1));
     assert!(!p.shown(&p.elements[1]) && p.shown(&p.elements[3]));
+}
+
+fn stack(d: &Doc) -> String {
+    let p = &d.pages[0];
+    let mut v: Vec<String> = p.elements.iter().map(|e| if e.group == 0 { e.id.to_string() } else { format!("{}g{}", e.id, e.group) }).collect();
+    v.insert(p.below(), "·".into());
+    v.join(" ")
+}
+
+#[test]
+fn restacking() {
+    let mut d = layered();
+    d.pages[0].elements = (1..=5).map(|i| rect(i, [0.0, 0.0, 9.0, 9.0], RED)).collect();
+    d.pages[0].elements[0].under = true;
+    assert_eq!(stack(&d), "1 · 2 3 4 5");
+    let mut go = |f: &dyn Fn(&mut Page)| { f(&mut d.pages[0]); stack(&d) };
+    // El contenido original es un lugar más de la pila.
+    assert_eq!(go(&|p| p.step(&[1], true)), "· 1 2 3 4 5");
+    assert_eq!(go(&|p| p.step(&[1], false)), "1 · 2 3 4 5");
+    assert_eq!(go(&|p| p.step(&[1], false)), "1 · 2 3 4 5");
+    assert_eq!(go(&|p| p.step(&[5], true)), "1 · 2 3 4 5");
+    // Al fondo: primero sobre el original, después por debajo.
+    assert_eq!(go(&|p| p.send(&[5], false)), "1 · 5 2 3 4");
+    assert_eq!(go(&|p| p.send(&[5], false)), "5 1 · 2 3 4");
+    assert_eq!(go(&|p| p.send(&[5, 2], true)), "1 · 3 4 5 2");
+    assert_eq!(go(&|p| p.gather(&[3, 5], 9, "G".into())), "1 · 4 3g9 5g9 2");
+    // Una capa ajena salta la carpeta; una de adentro se mueve en ella y sale por la punta.
+    assert_eq!(go(&|p| p.step(&[4], true)), "1 · 3g9 5g9 4 2");
+    assert_eq!(go(&|p| p.step(&[4], false)), "1 · 4 3g9 5g9 2");
+    assert_eq!(go(&|p| p.step(&[3], true)), "1 · 4 5g9 3g9 2");
+    assert_eq!(go(&|p| p.step(&[3, 5], true)), "1 · 4 2 5g9 3g9");
+    assert_eq!(go(&|p| p.step(&[3], true)), "1 · 4 2 5g9 3");
+    assert_eq!(go(&|p| p.restack(&[3], 5, Some(9))), "1 · 4 2 5g9 3g9");
+    assert_eq!(go(&|p| p.send(&[3], false)), "1 · 4 2 3g9 5g9");
+    // La carpeta entera puede ir debajo del contenido; la censura, no.
+    assert_eq!(go(&|p| p.restack(&[3, 5], 0, None)), "3g9 5g9 1 · 4 2");
+    d.pages[0].elements.push(el(7, [0.0; 4], Kind::Redact));
+    let mut go = |f: &dyn Fn(&mut Page)| { f(&mut d.pages[0]); stack(&d) };
+    assert_eq!(go(&|p| p.restack(&[7], 0, None)), "3g9 5g9 1 · 7 4 2");
+}
+
+#[test]
+fn merged_layers_keep_their_alpha() {
+    let mut d = layered();
+    let els = [Element { opacity: 0.5, ..rect(1, [10.0, 10.0, 20.0, 20.0], RED) }, rect(2, [40.0, 10.0, 10.0, 20.0], BLUE)];
+    let i = pdfcito::core::render::merged(&d, &els, [10.0, 10.0, 40.0, 20.0], 2.0).unwrap();
+    assert_eq!((i.width(), i.height()), (80, 40));
+    let (a, b, c) = (i.get_pixel(20, 20).0, i.get_pixel(50, 20).0, i.get_pixel(70, 20).0);
+    assert!(a[0] > 250 && a[1] < 5 && a[3].abs_diff(128) < 3, "{a:?}");
+    assert!(b[3] == 0 && c == [0, 0, 255, 255], "{b:?} {c:?}");
+    // Como imagen queda igual que las capas sueltas.
+    d.pages[0].elements = els.to_vec();
+    let loose = view(&d);
+    let id = d.add_asset(pdfcito::core::import::from_image("x".into(), &i.into(), 92).unwrap());
+    d.pages[0].elements = vec![el(3, [10.0, 10.0, 40.0, 20.0], Kind::Image { asset: id })];
+    let one = view(&d);
+    assert!(near(px(&loose, 20.0, 20.0), px(&one, 20.0, 20.0)) && near(px(&loose, 45.0, 20.0), px(&one, 45.0, 20.0)));
 }
 
 #[test]

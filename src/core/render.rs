@@ -56,6 +56,20 @@ pub fn layer(doc: &Doc, e: &Element, scale: f32, pad: f32) -> Res<RgbaImage> {
     pixels(&Source::new("", export::build(&one, &[0], &Default::default())?), 0, scale, false)
 }
 
+/// Varias capas juntas, con sus mezclas entre sí, recortadas a `r` y sin papel. Sale lista para guardar como PNG.
+pub fn merged(doc: &Doc, els: &[Element], r: [f32; 4], scale: f32) -> Res<RgbaImage> {
+    let mut one = Doc { sources: doc.sources.clone(), assets: doc.assets.clone(), next: 1, ..Default::default() };
+    let mut p = one.blank(r[2].max(1.0), r[3].max(1.0));
+    p.elements = els.iter().map(|e| Element { rect: [e.rect[0] - r[0], e.rect[1] - r[1], e.rect[2], e.rect[3]], hidden: false, under: false, group: 0, ..e.clone() }).collect();
+    one.pages.push(p);
+    let mut i = pixels(&Source::new("", export::build(&one, &[0], &Default::default())?), 0, scale, false)?;
+    for p in i.pixels_mut().filter(|p| p.0[3] > 0) {
+        let a = p.0[3] as u32;
+        for k in 0..3 { p.0[k] = ((p.0[k] as u32 * 255 + a / 2) / a).min(255) as u8 }
+    }
+    Ok(i)
+}
+
 /// Silueta desenfocada de una capa y cuánto se sale de su rectángulo.
 pub fn shadow(doc: &Doc, e: &Element, s: &Shadow, n: usize, total: usize) -> Res<(image::GrayImage, f32)> {
     let mut e = e.clone();

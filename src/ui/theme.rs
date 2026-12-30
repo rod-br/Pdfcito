@@ -64,17 +64,21 @@ pub fn calm() -> bool {
     CALM.get()
 }
 
+/// Tamaño que se puede dibujar: nunca cero, y de a cuartos de punto para no llenar la textura de letras al animar.
+fn px(size: f32) -> f32 {
+    (size.max(1.0) * 4.0).round() / 4.0
+}
 pub fn display(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("titulo".into()))
+    FontId::new(px(size), FontFamily::Name("titulo".into()))
 }
 pub fn body(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Proportional)
+    FontId::new(px(size), FontFamily::Proportional)
 }
 pub fn strong(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("fuerte".into()))
+    FontId::new(px(size), FontFamily::Name("fuerte".into()))
 }
 pub fn filled(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("relleno".into()))
+    FontId::new(px(size), FontFamily::Name("relleno".into()))
 }
 
 pub struct Fonts {

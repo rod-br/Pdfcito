@@ -321,6 +321,74 @@ impl Page {
             e.group = 0;
         }
     }
+    /// La pila sin estas capas, como `(capa, carpeta)`, y cuántas quedan debajo de la más baja y de la más alta de ellas.
+    /// El contenido original ocupa un lugar, como `(0, 0)`.
+    fn around(&self, ids: &[u64]) -> (Vec<(u64, u64)>, usize, usize) {
+        let mut all: Vec<_> = self.elements.iter().map(|e| (e.id, e.group)).collect();
+        all.insert(self.below(), (0, 0));
+        let mine = |e: &(u64, u64)| ids.contains(&e.0);
+        let lo = all.iter().position(mine).unwrap_or(0);
+        let hi = all.iter().rposition(mine).map_or(0, |h| all[..h].iter().filter(|e| !mine(e)).count());
+        all.retain(|e| !mine(e));
+        (all, lo, hi)
+    }
+    /// Carpeta en la que están todas, si es que no son la carpeta entera.
+    fn home(&self, ids: &[u64]) -> u64 {
+        let g = self.elements.iter().find(|e| ids.contains(&e.id)).map_or(0, |e| e.group);
+        let same = self.elements.iter().filter(|e| ids.contains(&e.id)).all(|e| e.group == g);
+        let whole = self.elements.iter().filter(|e| e.group == g).all(|e| ids.contains(&e.id));
+        if same && !whole { g } else { 0 }
+    }
+    /// Saca estas capas y las pone juntas en el lugar `at` de la pila, contada sin ellas y con el contenido original como un lugar más.
+    /// `group` es la carpeta a la que van; `None` deja a cada una en la suya.
+    pub fn restack(&mut self, ids: &[u64], at: usize, group: Option<u64>) {
+        let below = self.below();
+        let mut rest: Vec<Option<Element>> = std::mem::take(&mut self.elements).into_iter().map(Some).collect();
+        rest.insert(below, None);
+        let (mut moved, mut rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|e| e.as_ref().is_some_and(|e| ids.contains(&e.id)));
+        if let Some(g) = group { moved.iter_mut().flatten().for_each(|e| e.group = g) }
+        let at = at.min(rest.len());
+        rest.splice(at..at, moved);
+        let base = rest.iter().position(Option::is_none).unwrap_or(0);
+        self.elements = rest.into_iter().enumerate().filter_map(|(i, e)| e.map(|e| Element { under: i < base, ..e })).collect();
+        self.tidy();
+    }
+    /// Un lugar más arriba o más abajo. Las carpetas ajenas se saltan enteras y de la propia se sale por la punta.
+    pub fn step(&mut self, ids: &[u64], up: bool) {
+        let (rest, lo, hi) = self.around(ids);
+        let home = self.home(ids);
+        let at = if up { hi } else { lo };
+        let Some(&(_, next)) = (if up { rest.get(at) } else { at.checked_sub(1).and_then(|k| rest.get(k)) }) else {
+            // En la punta de todo sólo queda salir de la carpeta.
+            if home != 0 { self.restack(ids, at, Some(0)) }
+            return;
+        };
+        let (n, group) = match (home, next) {
+            (0, 0) => (1, None),
+            (0, g) => (rest.iter().filter(|e| e.1 == g).count(), None),
+            (h, g) if h == g => (1, Some(h)),
+            _ => (0, Some(0)),
+        };
+        self.restack(ids, if up { at + n } else { at - n }, group);
+    }
+    /// Arriba de todo, o abajo: primero justo sobre el contenido original y, si ya estaba ahí, por debajo.
+    pub fn send(&mut self, ids: &[u64], front: bool) {
+        let (rest, lo, _) = self.around(ids);
+        let home = self.home(ids);
+        if home != 0 {
+            let of = |e: &(u64, u64)| e.1 == home;
+            let at = if front { rest.iter().rposition(of).map_or(0, |k| k + 1) } else { rest.iter().position(of).unwrap_or(0) };
+            return self.restack(ids, at, Some(home));
+        }
+        let base = rest.iter().position(|e| e.0 == 0).unwrap_or(0) + 1;
+        self.restack(ids, if front { rest.len() } else if lo > base { base } else { 0 }, None);
+    }
+    /// Junta estas capas en una carpeta nueva, a la altura de la más alta.
+    pub fn gather(&mut self, ids: &[u64], id: u64, name: String) {
+        let (.., hi) = self.around(ids);
+        self.groups.push(Group { id, name, open: true, hidden: false, locked: false });
+        self.restack(ids, hi, Some(id));
+    }
     /// ¿Hace falta pintar el papel para que los modos de fusión den igual en cualquier lector?
     pub fn needs_paper(&self) -> bool {
         self.base.blend != Blend::Normal

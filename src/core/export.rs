@@ -603,8 +603,8 @@ impl Builder<'_> {
                 let source = self.doc.sources.get(src).ok_or("Falta un PDF del proyecto")?.clone();
                 let from = source.doc()?;
                 let pc = source.content(*index)?;
-                let r = pc.objects.get(edit.obj).ok_or("Ese objeto ya no está en el PDF")?.rect.map(|v| v as f64);
                 let (ops, own) = pc.alone(edit)?;
+                let r = pc.natural(edit).map(|v| v as f64);
                 let Object::Dictionary(own) = self.copy(*src, &from, &own.into()) else { return Ok(()) };
                 let b = e.bleed() as f64 / (h / r[3].max(0.01)).min(w / r[2].max(0.01)).max(0.01);
                 let inv = pc.geom.to_base.inv();
