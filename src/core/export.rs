@@ -1,9 +1,9 @@
 //! Salida: arma el PDF final a partir del modelo.
-use super::content::{Mat, PageContent, color_op, geom, num, op, page_id};
+use super::content::{Mat, color_op, geom, num, op, page_id};
 use super::fonts::{self, Face};
-use super::images;
+use super::images::{self, Tweaks};
 use super::model::*;
-use super::{Msg, Res, render};
+use super::{Msg, Res, import, layers, render};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -17,6 +17,8 @@ pub struct Options {
     /// Sin contraseña de apertura no se restringe nada.
     pub allow_print: bool,
     pub allow_copy: bool,
+    /// Cada capa sale como capa del PDF y las ocultas van apagadas. Si no, sale sólo lo que se ve.
+    pub layers: bool,
 }
 
 /// Renglones de un cuadro de texto: `(texto, x, línea de base, ancho)` relativos a su esquina.
@@ -29,14 +31,28 @@ pub fn text_lines(style: &TextStyle, text: &str, w: f32) -> Vec<(String, f32, f3
         .enumerate()
         .map(|(i, l)| {
             let lw = fonts::width(&f, style.size, &l);
-            let x = match style.align {
-                Align::Left => 0.0,
-                Align::Center => (w - lw) / 2.0,
-                Align::Right => w - lw,
-            };
-            (l, x, base + i as f32 * lh, lw)
+            (l, start(style, w, lw), base + i as f32 * lh, lw)
         })
         .collect()
+}
+/// Dónde empieza un renglón de ancho `lw` en una caja de ancho `w`.
+fn start(style: &TextStyle, w: f32, lw: f32) -> f32 {
+    match style.align {
+        Align::Left => 0.0,
+        Align::Center => (w - lw) / 2.0,
+        Align::Right => w - lw,
+    }
+}
+/// Cajas que ocupan las letras `from..to` de un cuadro de texto, desde su esquina. Una por renglón.
+pub fn text_boxes(style: &TextStyle, text: &str, w: f32, from: usize, to: usize) -> Vec<[f32; 4]> {
+    let f = fonts::face(&style.font);
+    let lh = style.size * style.line;
+    fonts::rows(&f, style.size, text, w).into_iter().enumerate().filter_map(|(i, (at, l))| {
+        let wide = |n: usize| fonts::width(&f, style.size, &l.chars().take(n).collect::<String>());
+        let n = l.chars().count();
+        let (a, b) = (from.max(at), to.min(at + n));
+        (a < b).then(|| [start(style, w, wide(n)) + wide(a - at), i as f32 * lh, wide(b - at) - wide(a - at), lh])
+    }).collect()
 }
 pub fn text_height(style: &TextStyle, text: &str, w: f32) -> f32 {
     fonts::wrap(&fonts::face(&style.font), style.size, text, w).len() as f32 * style.size * style.line
@@ -66,9 +82,13 @@ struct Builder<'a> {
     doc: &'a Doc,
     out: Document,
     copied: HashMap<(u32, ObjectId), ObjectId>,
-    assets: HashMap<u32, ObjectId>,
+    /// Imágenes ya puestas, con los retoques que llevan.
+    assets: HashMap<(u32, String), ObjectId>,
     fonts: BTreeMap<String, FontUse>,
     fields: Vec<ObjectId>,
+    layers: bool,
+    /// Capas nuevas del PDF: `(nombre, prendida, objeto)`.
+    made: Vec<(String, bool, ObjectId)>,
 }
 
 #[derive(Default)]
@@ -76,6 +96,24 @@ struct PageRes {
     font: Dictionary,
     xobject: Dictionary,
     gs: Dictionary,
+    props: Dictionary,
+}
+impl PageRes {
+    fn into_iter(self) -> impl Iterator<Item = (&'static str, Dictionary)> {
+        [("Font", self.font), ("XObject", self.xobject), ("ExtGState", self.gs), ("Properties", self.props)].into_iter().filter(|x| !x.1.is_empty())
+    }
+}
+/// Dibujo que se mezcla entero, no pieza por pieza.
+fn form(bbox: [f64; 4], res: Dictionary, body: Vec<u8>) -> Stream {
+    let group = dictionary! { "Type" => "Group", "S" => "Transparency" };
+    let d = dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => bbox.map(num).to_vec(), "Resources" => res, "Group" => group };
+    Stream::new(d, body)
+}
+fn encode(o: Vec<Operation>) -> Res<Vec<u8>> {
+    Content { operations: o }.encode().msg("No pude escribir la página")
+}
+fn put(name: &str) -> Operation {
+    Operation::new("Do", vec![Object::Name(name.into())])
 }
 
 pub fn build(doc: &Doc, pages: &[usize], opt: &Options) -> Res<Vec<u8>> {
@@ -100,6 +138,8 @@ pub fn assemble(doc: &Doc, pages: &[usize], opt: &Options) -> Res<Document> {
         assets: HashMap::new(),
         fonts: BTreeMap::new(),
         fields: vec![],
+        layers: opt.layers,
+        made: vec![],
     };
     let tree = b.out.new_object_id();
     let mut kids = vec![];
@@ -114,6 +154,10 @@ pub fn assemble(doc: &Doc, pages: &[usize], opt: &Options) -> Res<Document> {
     if !b.fields.is_empty() {
         let fields: Vec<Object> = std::mem::take(&mut b.fields).into_iter().map(Object::Reference).collect();
         catalog.set("AcroForm", dictionary! { "Fields" => fields, "NeedAppearances" => false });
+    }
+    // Sin esto, un lector muestra todo lo que quedó: en ese caso ya salió sólo lo que se ve.
+    if let Some(p) = opt.layers.then(|| b.optional()).flatten() {
+        catalog.set("OCProperties", p);
     }
     let root = b.out.add_object(catalog);
     b.out.trailer.set("Root", root);
@@ -197,35 +241,35 @@ impl Builder<'_> {
         let mut rotate = p.turns.rem_euclid(4) as i64 * 90;
         let mut to_user = Mat::ID;
         let mut own = PageRes::default();
-        let mut before: Vec<Operation> = vec![];
-        let mut streams: Vec<Object> = vec![];
-        let mut tail: Vec<Operation> = vec![];
-        let paint_bg = |before: &mut Vec<Operation>| {
-            if let Some(c) = p.bg {
-                before.extend([color_op("rg", c), op("re", &[0.0, 0.0, w, h]), op("f", &[])]);
-            }
-        };
+        // El original, listo para poner entre lo de abajo y lo de arriba.
+        let mut open: Vec<Operation> = vec![];
+        let mut body: Vec<u8> = vec![];
+        let mut close: Vec<Operation> = vec![];
+        let seen = !p.base.hidden || self.layers;
+        let faded = p.base.opacity < 0.999 || p.base.blend != Blend::Normal;
 
         match &p.kind {
-            PageKind::Blank => paint_bg(&mut before),
-            PageKind::Image { asset, fit, margin } => {
-                paint_bg(&mut before);
+            PageKind::Blank => {}
+            PageKind::Image { asset, fit, margin } if seen => {
                 let a = self.doc.assets.get(asset).ok_or("Falta una imagen del proyecto")?.clone();
                 let r = image_rect(&a, *fit, *margin, p.size).map(|v| v as f64);
                 let m = *margin as f64;
-                own.xobject.set("Pagina", self.asset(*asset)?);
-                before.extend([
-                    op("q", &[]),
+                own.xobject.set("Pagina", self.asset(*asset, None)?);
+                open.push(op("q", &[]));
+                self.gs(&mut own, &mut open, p.base.opacity, p.base.blend);
+                open.extend([
                     op("re", &[m, m, w - 2.0 * m, h - 2.0 * m]),
                     op("W", &[]),
                     op("n", &[]),
                     op("cm", &[r[2], 0.0, 0.0, r[3], r[0], h - r[1] - r[3]]),
-                    Operation::new("Do", vec!["Pagina".into()]),
+                    put("Pagina"),
                     op("Q", &[]),
                 ]);
             }
+            PageKind::Image { .. } => {}
             PageKind::Pdf { src, index } => {
-                let from = self.doc.sources.get(src).ok_or("Falta un PDF del proyecto")?.doc()?;
+                let source = self.doc.sources.get(src).ok_or("Falta un PDF del proyecto")?.clone();
+                let from = source.doc()?;
                 let pid = page_id(&from, *index)?;
                 let g = geom(&from, pid);
                 let plain = p.xf == Xf::default() && {
@@ -243,67 +287,80 @@ impl Builder<'_> {
                     let k = p.xf.s as f64;
                     g.to_base.then(Mat::scale(k, k)).then(Mat::translate(p.xf.dx as f64, p.xf.dy as f64)).then(flip)
                 };
-                if p.bg.is_some() {
-                    before.extend([op("q", &[]), to_user.op()]);
-                    paint_bg(&mut before);
-                    before.push(op("Q", &[]));
-                }
-                before.push(op("q", &[]));
-                if content != Mat::ID {
-                    before.push(content.op());
+                let state = layers::State::new(&from, *src, &self.doc.native);
+                let strip = (!self.layers && !state.all_on()).then_some(&state);
+                if seen {
+                    let (stream, r) = if strip.is_some() || p.edits.iter().any(|e| !e.is_noop()) {
+                        source.content(*index)?.rewrite(&p.edits, strip)?
+                    } else {
+                        (from.get_page_content(pid), own_resources(&from, pid))
+                    };
+                    let copied = self.copy(*src, &from, &Object::Dictionary(r));
+                    let r = if let Object::Dictionary(d) = copied { d } else { Dictionary::new() };
+                    open.push(op("q", &[]));
                     let b = g.bbox;
-                    before.extend([op("re", &[b[0], b[1], b[2] - b[0], b[3] - b[1]]), op("W", &[]), op("n", &[])]);
-                }
-                let body;
-                let r;
-                if p.edits.iter().any(|e| !e.is_noop()) {
-                    let pc = PageContent::load(&from, *index)?;
-                    body = pc.rewrite(&p.edits)?;
-                    r = pc.resources;
-                } else {
-                    body = from.get_page_content(pid);
-                    r = own_resources(&from, pid);
-                }
-                // Cierra los `q` que el original haya dejado abiertos.
-                let (mut open, mut extra) = (0i32, 0i32);
-                if let Ok(c) = Content::decode(&body) {
-                    for o in &c.operations {
-                        match o.operator.as_str() {
-                            "q" => open += 1,
-                            "Q" if open > 0 => open -= 1,
-                            "Q" => extra += 1,
-                            _ => {}
+                    if content != Mat::ID {
+                        open.push(content.op());
+                        open.extend([op("re", &[b[0], b[1], b[2] - b[0], b[3] - b[1]]), op("W", &[]), op("n", &[])]);
+                    }
+                    if faded {
+                        let f = self.out.add_object(form(b, r, stream));
+                        own.xobject.set("PcBase", f);
+                        self.gs(&mut own, &mut open, p.base.opacity, p.base.blend);
+                        open.push(put("PcBase"));
+                        close.push(op("Q", &[]));
+                    } else {
+                        res = r;
+                        // Cierra los `q` que el original haya dejado abiertos.
+                        let (mut left, mut extra) = (0i32, 0i32);
+                        if let Ok(c) = Content::decode(&stream) {
+                            for o in &c.operations {
+                                match o.operator.as_str() {
+                                    "q" => left += 1,
+                                    "Q" if left > 0 => left -= 1,
+                                    "Q" => extra += 1,
+                                    _ => {}
+                                }
+                            }
                         }
+                        (0..extra).for_each(|_| open.push(op("q", &[])));
+                        body = stream;
+                        (0..=left).for_each(|_| close.push(op("Q", &[])));
                     }
                 }
-                (0..extra).for_each(|_| before.push(op("q", &[])));
-                if let Object::Dictionary(d) = self.copy(*src, &from, &Object::Dictionary(r)) {
-                    res = d;
+                if !p.base.hidden {
+                    self.annotations(*src, &from, pid, &mut page, (!plain).then_some(content), strip);
                 }
-                streams.push(Object::Reference(self.out.add_object(Stream::new(Dictionary::new(), body))));
-                (0..=open).for_each(|_| tail.push(op("Q", &[])));
-                self.annotations(*src, &from, pid, &mut page, (!plain).then_some(content));
             }
         }
 
-        if !p.elements.is_empty() {
-            tail.extend([op("q", &[]), to_user.op()]);
-            for e in &p.elements {
-                self.element(e, h, n, total, &mut own, &mut tail)?;
-            }
-            tail.push(op("Q", &[]));
+        let (mut before, mut after): (Vec<Operation>, Vec<Operation>) = (vec![], vec![]);
+        if let Some(c) = p.bg.or(p.needs_paper().then_some([255; 3])) {
+            before.extend([op("q", &[]), to_user.op(), color_op("rg", c), op("re", &[0.0, 0.0, w, h]), op("f", &[]), op("Q", &[])]);
         }
-        let enc = |o: Vec<Operation>| Content { operations: o }.encode().msg("No pude escribir la página");
-        let first = self.out.add_object(Stream::new(Dictionary::new(), enc(before)?));
-        streams.insert(0, first.into());
-        if !tail.is_empty() {
-            let last = self.out.add_object(Stream::new(Dictionary::new(), enc(tail)?));
-            streams.push(last.into());
-        }
-        for (cat, add) in [("Font", own.font), ("XObject", own.xobject), ("ExtGState", own.gs)] {
-            if add.is_empty() {
-                continue;
+        let below = p.below();
+        for (list, out) in [(&p.elements[..below], &mut before), (&p.elements[below..], &mut after)] {
+            if list.iter().any(|e| self.layers || p.shown(e)) {
+                out.extend([op("q", &[]), to_user.op()]);
+                for e in list {
+                    self.element(e, p, n, total, &mut own, out)?;
+                }
+                out.push(op("Q", &[]));
             }
+        }
+        if self.layers && !p.elements.is_empty() && !(open.is_empty() && body.is_empty()) {
+            open.insert(0, self.layer("Contenido original", !p.base.hidden, &mut own));
+            close.push(op("EMC", &[]));
+        }
+        before.extend(open);
+        close.extend(after);
+        let mut streams: Vec<Object> = vec![];
+        for part in [encode(before)?, body, encode(close)?] {
+            if !part.is_empty() {
+                streams.push(self.out.add_object(Stream::new(Dictionary::new(), part)).into());
+            }
+        }
+        for (cat, add) in own.into_iter() {
             let mut d = match res.get(cat.as_bytes()) {
                 Ok(Object::Reference(id)) => self.out.get_dictionary(*id).cloned().unwrap_or_default(),
                 Ok(Object::Dictionary(d)) => d.clone(),
@@ -321,11 +378,62 @@ impl Builder<'_> {
         Ok(self.out.add_object(page))
     }
 
+    /// Abre una capa del PDF. Las que se llaman igual son la misma en todo el documento.
+    fn layer(&mut self, name: &str, on: bool, own: &mut PageRes) -> Operation {
+        let id = match self.made.iter().find(|m| m.0 == name && m.1 == on) {
+            Some(m) => m.2,
+            None => {
+                let id = self.out.add_object(dictionary! { "Type" => "OCG", "Name" => lopdf::text_string(name) });
+                self.made.push((name.into(), on, id));
+                id
+            }
+        };
+        let key = format!("PcL{}", id.0);
+        own.props.set(key.clone(), id);
+        Operation::new("BDC", vec!["OC".into(), Object::Name(key.into_bytes())])
+    }
+
+    /// Las capas que traían los originales, como las dejó la persona, más las nuevas.
+    fn optional(&mut self) -> Option<Dictionary> {
+        let mut all: Vec<Object> = vec![];
+        let (mut on, mut off): (Vec<Object>, Vec<Object>) = (vec![], vec![]);
+        let mut tree: Vec<(u8, Object)> = vec![];
+        for m in self.made.iter().rev() {
+            all.push(m.2.into());
+            if m.1 { on.push(m.2.into()) } else { off.push(m.2.into()) }
+            tree.push((0, m.2.into()));
+        }
+        let list = &self.doc.native;
+        for (i, x) in list.iter().enumerate() {
+            if x.id.0 == 0 {
+                let inner = list[i + 1..].iter().take_while(|y| y.src == x.src && y.depth > x.depth);
+                if inner.into_iter().any(|y| self.copied.contains_key(&(y.src, y.id))) {
+                    tree.push((x.depth, lopdf::text_string(&x.name)));
+                }
+                continue;
+            }
+            // Sólo las que usan las hojas que salen.
+            let Some(id) = self.copied.get(&(x.src, x.id)) else { continue };
+            all.push((*id).into());
+            if x.on { on.push((*id).into()) } else { off.push((*id).into()) }
+            tree.push((x.depth, (*id).into()));
+        }
+        if all.is_empty() {
+            return None;
+        }
+        let d = dictionary! { "Name" => "Pdfcito", "BaseState" => "ON", "ON" => on, "OFF" => off, "Order" => layers::order(&tree) };
+        Some(dictionary! { "OCGs" => all, "D" => d })
+    }
+
     /// Copia enlaces, comentarios y campos de formulario de la página original.
-    fn annotations(&mut self, src: u32, from: &Document, pid: ObjectId, page: &mut Dictionary, moved: Option<Mat>) {
+    fn annotations(&mut self, src: u32, from: &Document, pid: ObjectId, page: &mut Dictionary, moved: Option<Mat>, strip: Option<&layers::State>) {
         let Some(list) = from.get_dictionary(pid).ok().and_then(|d| d.get_deref(b"Annots", from).ok()).and_then(|a| a.as_array().ok()) else { return };
         let mut out: Vec<Object> = vec![];
         for a in list {
+            let mark = from.dereference(a).ok().and_then(|(_, a)| a.as_dict().ok()?.get(b"OC").ok());
+            if strip.zip(mark).is_some_and(|(s, m)| !s.shows(m)) {
+                continue;
+            }
             let Object::Reference(n) = self.copy(src, from, a) else {
                 if let Object::Dictionary(d) = self.copy(src, from, a) {
                     out.push(Object::Dictionary(d));
@@ -362,11 +470,16 @@ impl Builder<'_> {
         }
     }
 
-    fn asset(&mut self, id: u32) -> Res<ObjectId> {
-        if let Some(o) = self.assets.get(&id) {
+    fn asset(&mut self, id: u32, adjust: Option<&Tweaks>) -> Res<ObjectId> {
+        let adjust = adjust.filter(|t| **t != Tweaks::default());
+        let key = (id, adjust.map(|t| format!("{t:?}")).unwrap_or_default());
+        if let Some(o) = self.assets.get(&key) {
             return Ok(*o);
         }
-        let a = self.doc.assets.get(&id).ok_or("Falta una imagen del proyecto")?;
+        let mut a = self.doc.assets.get(&id).ok_or("Falta una imagen del proyecto")?.clone();
+        if let Some(t) = adjust {
+            a = Arc::new(import::from_image(a.name.clone(), &t.apply(&images::decode(&a.bytes, "png")?, None), 92)?);
+        }
         let mut d = dictionary! {
             "Type" => "XObject", "Subtype" => "Image", "Width" => a.w as i64, "Height" => a.h as i64,
             "BitsPerComponent" => 8, "ColorSpace" => "DeviceRGB"
@@ -386,51 +499,135 @@ impl Builder<'_> {
             let img = images::decode(&a.bytes, "png")?;
             if img.color().has_alpha() {
                 let alpha: Vec<u8> = img.to_rgba8().pixels().map(|p| p.0[3]).collect();
-                let m = dictionary! {
-                    "Type" => "XObject", "Subtype" => "Image", "Width" => a.w as i64, "Height" => a.h as i64,
-                    "BitsPerComponent" => 8, "ColorSpace" => "DeviceGray"
-                };
-                d.set("SMask", self.out.add_object(Stream::new(m, alpha)));
+                d.set("SMask", self.mask(a.w, a.h, alpha));
             }
             Stream::new(d, img.to_rgb8().into_raw())
         };
         let o = self.out.add_object(s);
-        self.assets.insert(id, o);
+        self.assets.insert(key, o);
         Ok(o)
     }
+    fn mask(&mut self, w: u32, h: u32, alpha: Vec<u8>) -> ObjectId {
+        let d = dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "BitsPerComponent" => 8, "ColorSpace" => "DeviceGray"
+        };
+        self.out.add_object(Stream::new(d, alpha))
+    }
 
-    fn gs(&mut self, res: &mut PageRes, out: &mut Vec<Operation>, alpha: f32, multiply: bool) {
-        if alpha >= 0.999 && !multiply {
+    fn gs(&mut self, res: &mut PageRes, out: &mut Vec<Operation>, alpha: f32, blend: Blend) {
+        if alpha >= 0.999 && blend == Blend::Normal {
             return;
         }
-        let name = format!("PcA{}{}", (alpha * 100.0) as u32, if multiply { "M" } else { "" });
+        let name = format!("PcA{}{}", (alpha * 1000.0).round() as u32, if blend == Blend::Normal { String::new() } else { format!("{blend:?}") });
         let mut d = dictionary! { "Type" => "ExtGState", "ca" => num(alpha as f64), "CA" => num(alpha as f64) };
-        if multiply {
-            d.set("BM", "Multiply");
+        if blend != Blend::Normal {
+            d.set("BM", Object::Name(format!("{blend:?}").into_bytes()));
         }
         res.gs.set(name.clone(), d);
         out.push(Operation::new("gs", vec![Object::Name(name.into_bytes())]));
     }
 
-    fn element(&mut self, e: &Element, page_h: f64, n: usize, total: usize, res: &mut PageRes, out: &mut Vec<Operation>) -> Res<()> {
+    /// Una capa: sombra, mezcla y dibujo.
+    fn element(&mut self, e: &Element, p: &Page, n: usize, total: usize, res: &mut PageRes, out: &mut Vec<Operation>) -> Res<()> {
+        let shown = p.shown(e);
+        if !shown && !self.layers {
+            return Ok(());
+        }
+        if self.layers {
+            let name = p.group(e.group).map_or_else(|| e.title(), |g| g.name.clone());
+            out.push(self.layer(&name, shown, res));
+        }
         let [x, y, w, h] = e.rect.map(|v| v as f64);
         // Coordenadas locales: origen en la esquina superior izquierda del elemento, `y` hacia arriba.
-        let top = page_h - y;
-        out.push(op("q", &[]));
-        if e.angle != 0.0 {
-            let (s, c) = (-e.angle as f64).to_radians().sin_cos();
-            let (cx, cy) = (x + w / 2.0, top - h / 2.0);
-            out.push(Mat::translate(-cx, -cy).then(Mat([c, s, -s, c, 0.0, 0.0])).then(Mat::translate(cx, cy)).op());
+        let top = p.size.1 as f64 - y;
+        let turn = Mat::rotate(-e.angle as f64, x + w / 2.0, top - h / 2.0);
+        if let Some(s) = e.shadow.filter(|s| s.alpha > 0.0) {
+            let (img, pad) = render::shadow(self.doc, e, &s, n, total)?;
+            let mask = self.mask(img.width(), img.height(), img.into_raw());
+            let one = dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => 1, "Height" => 1, "BitsPerComponent" => 8, "ColorSpace" => "DeviceRGB", "SMask" => mask
+            };
+            let id = self.out.add_object(Stream::new(one, s.color.to_vec()).with_compression(false));
+            let name = format!("Som{}", id.0);
+            res.xobject.set(name.clone(), id);
+            let pad = pad as f64;
+            out.push(op("q", &[]));
+            self.gs(res, out, s.alpha * e.opacity, Blend::Normal);
+            out.push(turn.then(Mat::translate(s.dx as f64, -s.dy as f64)).op());
+            out.extend([op("cm", &[w + 2.0 * pad, 0.0, 0.0, h + 2.0 * pad, x - pad, top - h - pad]), put(&name), op("Q", &[])]);
         }
-        out.push(op("cm", &[1.0, 0.0, 0.0, 1.0, x, top]));
-        self.gs(res, out, e.opacity, matches!(e.kind, Kind::Highlight { .. }));
-        match &e.kind {
-            Kind::Image { asset } => {
-                let id = self.asset(*asset)?;
-                let name = format!("Img{asset}");
+        out.push(op("q", &[]));
+        if let Kind::Adjust { color } = &e.kind {
+            self.gs(res, out, e.opacity, e.mode());
+            out.extend([color_op("rg", *color), op("re", &[0.0, 0.0, p.size.0 as f64, p.size.1 as f64]), op("f", &[])]);
+        } else {
+            if e.angle != 0.0 {
+                out.push(turn.op());
+            }
+            out.push(op("cm", &[1.0, 0.0, 0.0, 1.0, x, top]));
+            // Varias piezas encimadas se mezclan como una sola; si no, se notarían los cruces.
+            let single = e.border.is_none() && matches!(e.kind, Kind::Image { .. } | Kind::Highlight { .. } | Kind::Redact);
+            let mixed = e.opacity < 0.999 || e.mode() != Blend::Normal;
+            if mixed && !single {
+                let (mut inner, mut ops) = (PageRes::default(), vec![]);
+                self.figure(e, n, total, &mut inner, &mut ops)?;
+                let b = e.bleed() as f64;
+                let mut r = Dictionary::new();
+                inner.into_iter().for_each(|(k, v)| r.set(k, v));
+                let id = self.out.add_object(form([-b, -h - b, w + b, b], r, encode(ops)?));
+                let name = format!("Capa{}", id.0);
                 res.xobject.set(name.clone(), id);
-                out.push(op("cm", &[w, 0.0, 0.0, h, 0.0, -h]));
-                out.push(Operation::new("Do", vec![Object::Name(name.into_bytes())]));
+                self.gs(res, out, e.opacity, e.mode());
+                out.push(put(&name));
+            } else {
+                self.gs(res, out, e.opacity, e.mode());
+                self.figure(e, n, total, res, out)?;
+            }
+        }
+        out.push(op("Q", &[]));
+        if self.layers {
+            out.push(op("EMC", &[]));
+        }
+        Ok(())
+    }
+
+    /// El dibujo solo, desde la esquina superior izquierda y con `y` hacia arriba.
+    fn figure(&mut self, e: &Element, n: usize, total: usize, res: &mut PageRes, out: &mut Vec<Operation>) -> Res<()> {
+        let (w, h) = (e.rect[2] as f64, e.rect[3] as f64);
+        let round = (e.round as f64).min(w.min(h) / 2.0).max(0.0);
+        match &e.kind {
+            Kind::Adjust { .. } => {}
+            Kind::Image { asset } => {
+                let id = self.asset(*asset, e.adjust.as_ref())?;
+                let name = format!("Img{}", id.0);
+                res.xobject.set(name.clone(), id);
+                out.push(op("q", &[]));
+                if round > 0.0 {
+                    out.extend(rounded(w, h, round));
+                    out.extend([op("W", &[]), op("n", &[])]);
+                }
+                out.extend([op("cm", &[w, 0.0, 0.0, h, 0.0, -h]), put(&name), op("Q", &[])]);
+                if let Some((c, lw)) = e.border.filter(|b| b.1 > 0.0) {
+                    out.extend([color_op("RG", c), op("w", &[lw as f64])]);
+                    out.extend(rounded(w, h, round));
+                    out.push(op("S", &[]));
+                }
+            }
+            Kind::Object { src, index, edit } => {
+                let source = self.doc.sources.get(src).ok_or("Falta un PDF del proyecto")?.clone();
+                let from = source.doc()?;
+                let pc = source.content(*index)?;
+                let (ops, own) = pc.alone(edit)?;
+                let r = pc.natural(edit).map(|v| v as f64);
+                let Object::Dictionary(own) = self.copy(*src, &from, &own.into()) else { return Ok(()) };
+                let b = e.bleed() as f64 / (h / r[3].max(0.01)).min(w / r[2].max(0.01)).max(0.01);
+                let inv = pc.geom.to_base.inv();
+                let (p, q) = (inv.at(r[0] - b, r[1] - b), inv.at(r[0] + r[2] + b, r[1] + r[3] + b));
+                let id = self.out.add_object(form([p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1)], own, encode(ops)?));
+                let name = format!("Obj{}", id.0);
+                res.xobject.set(name.clone(), id);
+                let k = Mat::scale(w / r[2].max(0.01), -h / r[3].max(0.01));
+                out.extend([op("q", &[]), pc.geom.to_base.then(Mat::translate(-r[0], -r[1])).then(k).op(), put(&name), op("Q", &[])]);
             }
             Kind::Highlight { color } => out.extend([color_op("rg", *color), op("re", &[0.0, -h, w, h]), op("f", &[])]),
             Kind::Redact => out.extend([color_op("rg", [0; 3]), op("re", &[0.0, -h, w, h]), op("f", &[])]),
@@ -452,7 +649,7 @@ impl Builder<'_> {
                 let closed = matches!(shape, ShapeKind::Rect | ShapeKind::Ellipse);
                 for line in shape_lines(*shape, w, h, lw, *flip) {
                     match line {
-                        Outline::Rect => out.push(op("re", &[0.0, -h, w, h])),
+                        Outline::Rect => out.extend(rounded(w, h, round)),
                         Outline::Ellipse => {
                             let (rx, ry, k) = (w / 2.0, h / 2.0, 0.5522847);
                             let p = |a: f64, b: f64| [rx + a * rx, -ry + b * ry];
@@ -517,7 +714,6 @@ impl Builder<'_> {
                 }
             }
         }
-        out.push(op("Q", &[]));
         Ok(())
     }
 
@@ -583,8 +779,8 @@ impl Builder<'_> {
             }
             // Ya se dibuja como un rectángulo común, para no volver a entrar acá.
             if e.kind == Kind::Redact {
-                e.kind = Kind::Shape { shape: ShapeKind::Rect, stroke: None, width: 0.0, fill: Some([0; 3]), flip: false };
-                e.opacity = 1.0;
+                let fill = Kind::Shape { shape: ShapeKind::Rect, stroke: None, width: 0.0, fill: Some([0; 3]), flip: false };
+                *e = Element { angle: e.angle, ..Element::new(e.id, e.rect, fill) };
             }
         }
         let bytes = build(&one, &[0], &Options::default())?;
@@ -598,13 +794,15 @@ impl Builder<'_> {
         // Un identificador imposible para una imagen del proyecto.
         let key = u32::MAX - n as u32;
         let id = self.out.add_object(Stream::new(d, jpg).with_compression(false));
-        self.assets.insert(key, id);
+        self.assets.insert((key, String::new()), id);
         Ok(Page {
             kind: PageKind::Blank,
             bg: None,
             edits: vec![],
+            groups: vec![],
+            base: Base::default(),
             xf: Xf::default(),
-            elements: vec![Element { id: 0, rect: [0.0, 0.0, p.size.0, p.size.1], angle: 0.0, opacity: 1.0, kind: Kind::Image { asset: key } }],
+            elements: vec![Element::new(0, [0.0, 0.0, p.size.0, p.size.1], Kind::Image { asset: key })],
             ..p.clone()
         })
     }
@@ -620,6 +818,26 @@ fn own_resources(doc: &Document, page: ObjectId) -> Dictionary {
         id = d.get(b"Parent").and_then(|p| p.as_reference()).ok();
     }
     Dictionary::new()
+}
+
+/// Rectángulo con esquinas redondeadas, desde la esquina superior izquierda y con `y` hacia arriba.
+fn rounded(w: f64, h: f64, r: f64) -> Vec<Operation> {
+    if r <= 0.0 {
+        return vec![op("re", &[0.0, -h, w, h])];
+    }
+    let k = r * 0.4477153;
+    vec![
+        op("m", &[r, 0.0]),
+        op("l", &[w - r, 0.0]),
+        op("c", &[w - k, 0.0, w, -k, w, -r]),
+        op("l", &[w, r - h]),
+        op("c", &[w, k - h, w - k, -h, w - r, -h]),
+        op("l", &[r, -h]),
+        op("c", &[k, -h, 0.0, k - h, 0.0, r - h]),
+        op("l", &[0.0, -r]),
+        op("c", &[0.0, -k, k, 0.0, r, 0.0]),
+        op("h", &[]),
+    ]
 }
 
 pub enum Outline {

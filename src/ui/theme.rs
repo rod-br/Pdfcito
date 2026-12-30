@@ -22,6 +22,8 @@ pub struct Pal {
     pub blue_soft: Color32,
     pub yellow: Color32,
     pub green: Color32,
+    /// El papel cálido donde vive Cito.
+    pub cream: Color32,
 }
 
 const fn c(hex: u32) -> Color32 {
@@ -49,6 +51,7 @@ fn at(t: f32) -> Pal {
         blue_soft: m(0xE4EAFD, 0x232D4D),
         yellow: m(0xFFD23F, 0xFFD23F),
         green: m(0x168A55, 0x4CCB8C),
+        cream: m(0xFCF0DD, 0x2B2620),
     }
 }
 
@@ -64,17 +67,21 @@ pub fn calm() -> bool {
     CALM.get()
 }
 
+/// Tamaño que se puede dibujar: nunca cero, y de a cuartos de punto para no llenar la textura de letras al animar.
+fn px(size: f32) -> f32 {
+    (size.max(1.0) * 4.0).round() / 4.0
+}
 pub fn display(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("titulo".into()))
+    FontId::new(px(size), FontFamily::Name("titulo".into()))
 }
 pub fn body(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Proportional)
+    FontId::new(px(size), FontFamily::Proportional)
 }
 pub fn strong(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("fuerte".into()))
+    FontId::new(px(size), FontFamily::Name("fuerte".into()))
 }
 pub fn filled(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("relleno".into()))
+    FontId::new(px(size), FontFamily::Name("relleno".into()))
 }
 
 pub struct Fonts {
@@ -134,9 +141,10 @@ impl Fonts {
     }
 }
 
-pub fn apply(ctx: &egui::Context, dark: bool, calm: bool) {
+/// Pone los colores. Con `now` cambian de golpe, sin fundirse.
+pub fn apply(ctx: &egui::Context, dark: bool, calm: bool, now: bool) {
     CALM.set(calm);
-    let t = ctx.animate_bool_with_time(egui::Id::unique("tema"), dark, if calm { 0.0 } else { 0.35 });
+    let t = ctx.animate_bool_with_time(egui::Id::unique("tema"), dark, if calm || now { 0.0 } else { 0.35 });
     let p = at(t);
     let first = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("tema-puesto")));
     if first == Some(t) {

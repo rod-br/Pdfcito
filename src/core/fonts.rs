@@ -167,25 +167,30 @@ fn advance(f: &ttf_parser::Face, c: char) -> f32 {
 
 /// Corta el texto en líneas que entran en `max` puntos, respetando los saltos manuales.
 pub fn wrap(face: &Face, size: f32, text: &str, max: f32) -> Vec<String> {
+    rows(face, size, text, max).into_iter().map(|r| r.1).collect()
+}
+/// Las mismas líneas, y en qué letra del texto empieza cada una.
+pub fn rows(face: &Face, size: f32, text: &str, max: f32) -> Vec<(usize, String)> {
     let f = face.parse();
     let k = size / face.upem;
     let mut out = vec![];
+    let mut at = 0;
     for para in text.split('\n') {
-        let (mut line, mut w) = (String::new(), 0.0f32);
+        let (mut line, mut w, mut start) = (String::new(), 0.0f32, at);
         for word in para.split_inclusive(' ') {
             let trimmed: f32 = word.trim_end().chars().map(|c| advance(&f, c) * k).sum();
             let full: f32 = word.chars().map(|c| advance(&f, c) * k).sum();
             if w + trimmed > max + 0.01 && !line.is_empty() {
-                out.push(std::mem::take(&mut line).trim_end().to_string());
-                w = 0.0;
+                out.push((start, std::mem::take(&mut line).trim_end().to_string()));
+                (w, start) = (0.0, at);
             }
             if trimmed > max {
                 // Palabra más ancha que la caja: se corta por letra.
-                for c in word.chars() {
+                for (i, c) in word.chars().enumerate() {
                     let cw = advance(&f, c) * k;
                     if w + cw > max && !line.is_empty() {
-                        out.push(std::mem::take(&mut line));
-                        w = 0.0;
+                        out.push((start, std::mem::take(&mut line)));
+                        (w, start) = (0.0, at + i);
                     }
                     line.push(c);
                     w += cw;
@@ -194,8 +199,10 @@ pub fn wrap(face: &Face, size: f32, text: &str, max: f32) -> Vec<String> {
                 line.push_str(word);
                 w += full;
             }
+            at += word.chars().count();
         }
-        out.push(line);
+        out.push((start, line));
+        at += 1;
     }
     out
 }

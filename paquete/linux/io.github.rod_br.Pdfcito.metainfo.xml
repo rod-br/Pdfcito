@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.rod_br.Pdfcito</id>
+  <name>Pdfcito</name>
+  <summary>Editar, convertir y firmar PDFs e imágenes</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.rod_br"><name>rod-br</name></developer>
+  <description>
+    <p>Todo pasa en tu compu, con un gato que te acompaña: sin internet, sin cuentas y sin telemetría.</p>
+    <ul>
+      <li>Cambiá el texto, los colores y las imágenes de un PDF que ya está hecho</li>
+      <li>Trabajá por capas, con modos de fusión, opacidad, máscaras de recorte y ajustes</li>
+      <li>Uní, separá, girá y reordená hojas</li>
+      <li>Firmá a mano, con letra, con foto o con certificado digital</li>
+      <li>Convertí entre HEIC, JPG, PNG, WebP, AVIF, SVG, documentos de Office y PDF</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">pdfcito.desktop</launchable>
+  <provides><binary>pdfcito</binary></provides>
+  <url type="homepage">https://github.com/rod-br/Pdfcito</url>
+  <url type="bugtracker">https://github.com/rod-br/Pdfcito/issues</url>
+  <screenshots>
+    <screenshot type="default"><image>https://raw.githubusercontent.com/rod-br/Pdfcito/v@VERSION@/docs/inicio.png</image></screenshot>
+    <screenshot><image>https://raw.githubusercontent.com/rod-br/Pdfcito/v@VERSION@/docs/oscuro.png</image></screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <releases><release version="@VERSION@" date="@FECHA@"/></releases>
+</component>

@@ -13,8 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-22.04, bin: pdfcito, nombre: pdfcito-linux-x86_64 }
-          - { os: windows-latest, bin: pdfcito.exe, nombre: pdfcito-windows-x86_64 }
+          # La más vieja que ofrece GitHub: lo compilado ahí anda también en las distribuciones más nuevas.
+          - { os: ubuntu-22.04, bin: pdfcito, nombre: linux }
+          - { os: windows-latest, bin: pdfcito.exe, nombre: windows }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -27,26 +28,75 @@ jobs:
           else choco install nasm -y --no-progress && echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"; fi
       - run: cargo test --release --locked
       - run: cargo build --release --locked
-      - name: Empaquetar
-        shell: bash
-        run: |
-          mkdir salida
-          cp target/release/${{ matrix.bin }} LICENSE LICENCIAS.md salida/
-          if [ "$RUNNER_OS" = Linux ]; then cp paquete/* assets/icon.png salida/; fi
       - uses: actions/upload-artifact@v4
-        with: { name: "${{ matrix.nombre }}", path: salida }
+        with: { name: "${{ matrix.nombre }}", path: "target/release/${{ matrix.bin }}" }
+
+  empaquetar:
+    needs: compilar
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: listo }
+      - run: sudo apt-get update && sudo apt-get install -y nsis zip desktop-file-utils
+      - name: El .exe no pide nada que falte en un Windows recién instalado
+        run: "! objdump -p listo/windows/pdfcito.exe | grep -iE 'DLL Name: (vcruntime|msvcp)'"
+      - run: desktop-file-validate paquete/linux/pdfcito.desktop
+      - run: paquete/armar.sh listo/linux/pdfcito listo/windows/pdfcito.exe descargas
+      - uses: actions/upload-artifact@v4
+        with: { name: descargas, path: descargas }
+
+  probar:
+    needs: empaquetar
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python -m pip install pillow
+      - uses: actions/download-artifact@v4
+        with: { name: descargas, path: descargas }
+      - name: OpenGL por software, solo para la prueba
+        if: runner.os == 'Windows'
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa"
+          "MESA=C:\msys64\ucrt64\bin" >> $env:GITHUB_ENV
+      - name: Instalar, usar y desinstalar en Windows
+        if: runner.os == 'Windows'
+        run: python paquete/probar.py descargas capturas
+      - name: Instalar, usar y desinstalar en Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb dbus openbox xdotool wmctrl libglib2.0-bin
+          xvfb-run -s '-noreset -screen 0 1280x800x24' dbus-run-session -- sh -c 'openbox & sleep 1; python paquete/probar.py descargas capturas'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "capturas-${{ matrix.os }}", path: capturas }
+
   publicar:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: compilar
+    needs: [empaquetar, probar]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+      - name: El tag coincide con la versión
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - uses: actions/download-artifact@v4
-        with: { path: listo }
-      - run: |
-          cd listo
-          tar czf pdfcito-linux-x86_64.tar.gz --mode='u+rwx,go+rx' pdfcito-linux-x86_64
-          (cd pdfcito-windows-x86_64 && zip -r ../pdfcito-windows-x86_64.zip .)
-          gh release create "$GITHUB_REF_NAME" *.tar.gz *.zip --generate-notes -R "$GITHUB_REPOSITORY"
+        with: { name: descargas, path: descargas }
+      # Si el release se creó desde la web, se le suman los archivos y se respeta lo que tenga escrito.
+      - name: Publicar
         env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          datos=(--title "Pdfcito ${GITHUB_REF_NAME#v}" --notes-file paquete/novedades.md)
+          if texto=$(gh release view "$GITHUB_REF_NAME" --json body --jq .body); then
+            gh release upload "$GITHUB_REF_NAME" descargas/* --clobber
+            [ -n "$texto" ] || gh release edit "$GITHUB_REF_NAME" "${datos[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" descargas/* --verify-tag "${datos[@]}"
+          fi

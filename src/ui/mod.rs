@@ -1,10 +1,22 @@
 //! Interfaz: todo se dibuja a mano sobre egui.
+pub mod ask;
+pub mod blend;
 pub mod canvas;
+pub mod cat;
+pub mod cito;
 pub mod convert;
 pub mod dialogs;
+pub mod draw;
 pub mod editor;
+pub mod fx;
 pub mod home;
+pub mod ink;
 pub mod jobs;
-pub mod mascot;
+pub mod moves;
+pub mod picker;
+pub mod props;
+pub mod stage;
 pub mod theme;
+#[cfg(target_os = "linux")]
+pub mod wayland;
 pub mod widgets;

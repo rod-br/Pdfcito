@@ -1,5 +1,7 @@
 //! Trabajo en segundo plano: la interfaz nunca espera.
 use crate::core::content::PageContent;
+use crate::core::find::Words;
+use crate::core::images::Tweaks;
 use crate::core::model::*;
 use crate::core::{Res, render};
 use eframe::egui;
@@ -31,6 +33,11 @@ impl Jobs {
             ctx.request_repaint();
         });
     }
+    /// Buzón para quien avisa por su cuenta, como la captura de la ventana.
+    pub fn post(&self) -> impl Fn(Then) + Send + 'static {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        move |t| { let _ = tx.send(t); ctx.request_repaint() }
+    }
     pub fn done(&self) -> Vec<Then> {
         self.rx.try_iter().collect()
     }
@@ -44,24 +51,38 @@ pub struct Key {
     pub scale: u32,
 }
 
+/// Algo que se dibuja aparte de la hoja y se guarda como textura.
+pub enum What {
+    Image(Arc<Asset>, Option<Tweaks>),
+    /// Una capa sola, derecha y sin mezclar.
+    Piece(Box<Element>),
+    /// La silueta desenfocada de una capa.
+    Shadow(Box<Element>, Shadow, usize, usize),
+}
+
 pub enum Want {
     Page(Key, Arc<Doc>, Box<Page>),
-    Asset(u32, Arc<Asset>),
+    Tile { hash: u64, scale: u32, doc: Arc<Doc>, what: What },
     Content(u32, usize, Arc<Source>),
+    /// Sólo lo que está escrito, para buscar.
+    Words(u32, usize, Arc<Source>),
 }
 impl Want {
     fn id(&self) -> (u8, u64, u64, u32) {
         match self {
             Want::Page(k, ..) => (0, k.page, k.hash, k.scale),
-            Want::Asset(id, _) => (1, *id as u64, 0, 0),
+            Want::Tile { hash, scale, .. } => (1, *hash, 0, *scale),
             Want::Content(s, i, _) => (2, *s as u64, *i as u64, 0),
+            Want::Words(s, i, _) => (3, *s as u64, *i as u64, 0),
         }
     }
 }
 pub enum Got {
     Page(Key, Res<egui::ColorImage>),
-    Asset(u32, Res<egui::ColorImage>),
+    /// Con el aire que quedó alrededor, en puntos.
+    Tile { hash: u64, scale: u32, img: Res<(egui::ColorImage, f32)> },
     Content(u32, usize, Res<Arc<PageContent>>),
+    Words(u32, usize, Res<Words>),
 }
 
 type Queue = (Mutex<(Vec<Want>, HashSet<(u8, u64, u64, u32)>)>, Condvar);
@@ -117,6 +138,14 @@ impl Renderer {
 pub fn color_image(i: &image::RgbaImage) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
 }
+/// Para lo que sale del dibujante de PDF, que ya viene premultiplicado.
+fn soft_image(i: &image::RgbaImage) -> egui::ColorImage {
+    egui::ColorImage::from_rgba_premultiplied([i.width() as usize, i.height() as usize], i.as_raw())
+}
+/// Aire alrededor de una capa sola, para que no se corte lo que sobresale.
+pub fn air(e: &Element) -> f32 {
+    e.bleed() + 1.0
+}
 
 fn work(w: Want) -> Got {
     fn safe<T>(f: impl FnOnce() -> Res<T>) -> Res<T> {
@@ -124,14 +153,28 @@ fn work(w: Want) -> Got {
     }
     match w {
         Want::Page(k, doc, page) => {
-            let r = safe(|| render::base(&doc, &page, k.scale as f32 / 100.0).map(|i| color_image(&i)));
+            let r = safe(|| render::base(&doc, &page, k.scale as f32 / 100.0).map(|i| soft_image(&i)));
             Got::Page(k, r)
         }
-        Want::Asset(id, a) => Got::Asset(id, safe(|| {
-            let i = crate::core::images::decode(&a.bytes, "png")?;
-            let i = if i.width().max(i.height()) > 2048 { i.thumbnail(2048, 2048) } else { i };
-            Ok(color_image(&i.to_rgba8()))
-        })),
-        Want::Content(s, i, src) => Got::Content(s, i, safe(|| PageContent::load(&*src.doc()?, i).map(Arc::new))),
+        Want::Tile { hash, scale, doc, what } => Got::Tile { hash, scale, img: safe(|| match what {
+            What::Image(a, t) => {
+                let i = crate::core::images::decode(&a.bytes, "png")?;
+                let k = (2048.0 / i.width().max(i.height()) as f32).min(1.0);
+                let i = if k < 1.0 { i.thumbnail(2048, 2048) } else { i };
+                let i = t.map_or_else(|| i.clone(), |t| t.apply(&i, Some(k)));
+                Ok((color_image(&i.to_rgba8()), 0.0))
+            }
+            What::Piece(e) => {
+                let pad = air(&e);
+                Ok((soft_image(&render::layer(&doc, &e, scale as f32 / 100.0, pad)?), pad))
+            }
+            What::Shadow(e, s, n, total) => {
+                let (g, pad) = render::shadow(&doc, &e, &s, n, total)?;
+                let px = g.pixels().map(|p| egui::Color32::from_white_alpha(p.0[0])).collect();
+                Ok((egui::ColorImage::new([g.width() as usize, g.height() as usize], px), pad))
+            }
+        }) },
+        Want::Content(s, i, src) => Got::Content(s, i, safe(|| src.content(i))),
+        Want::Words(s, i, src) => Got::Words(s, i, safe(|| src.words(i))),
     }
 }

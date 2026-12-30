@@ -1,13 +1,13 @@
 [package]
 name = "pdfcito"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Editor, conversor y firmador de PDFs e imágenes. Local, en Rust puro."
 license = "MIT"
 repository = "https://github.com/rod-br/Pdfcito"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "glow", "wayland", "x11"] }
 egui-phosphor = { version = "0.15", default-features = false, features = ["regular", "fill"] }
 lopdf = "0.48"
 hayro = "0.10"
@@ -27,6 +27,7 @@ subsetter = "0.2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 dirs = "6"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rayon = "1"
 cms = { version = "0.2", features = ["builder"] }
 x509-cert = { version = "0.2", features = ["builder"] }
@@ -34,8 +35,24 @@ rsa = { version = "0.9", features = ["sha2"] }
 sha2 = { version = "0.10", features = ["oid"] }
 p12-keystore = "0.4"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# En Wayland: barra de título, archivos que se sueltan e imágenes copiadas.
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland-csd-adwaita", "wayland-dlopen"] }
+wayland-client = { version = "0.31", features = ["system"] }
+rustix = { version = "1", features = ["event"] }
+libc = "0.2"
+
+[dev-dependencies]
+image-webp = "0.2"
+
 [build-dependencies]
 winresource = "0.1"
+
+[lints.clippy]
+collapsible_if = "allow"
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
 
 [profile.dev]
 opt-level = 1
