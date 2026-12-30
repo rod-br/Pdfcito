@@ -150,7 +150,7 @@ impl Editor {
         let changed = match (c, at) {
             (Cmd::All, _) => { self.pick_all(); false }
             // El sistema contesta en el cuadro siguiente, con lo último que se haya copiado en cualquier programa.
-            (Cmd::Paste, _) => { ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste); ctx.request_repaint(); false }
+            (Cmd::Paste, _) => { self.ask(|app, ctx| app.paste(ctx)); false }
             (Cmd::Copy, _) => { ctx.copy_text(self.copy()); false }
             (Cmd::Cut, _) => { ctx.copy_text(self.copy()); self.canvas.delete(&mut self.doc) }
             (Cmd::Duplicate, _) => canvas.duplicate(doc, 14.0),
@@ -383,12 +383,14 @@ impl Editor {
         let (dpi, most) = if to == To::Clipboard { (200.0, 2400.0) } else { (300.0, 5000.0) };
         let scale = (dpi / 72.0f32).min(most / r[2].max(r[3]).max(1.0));
         self.ask(move |app, _| {
+            let as_png = app.wants_png();
             app.jobs.run(move || {
                 let img = if els.is_empty() { render::full(&doc, i, scale) } else { render::merged(&doc, &els, r, scale) };
                 if to == To::Clipboard {
+                    let png = img.as_ref().ok().filter(|_| as_png).and_then(|i| images::encode(&i.clone().into(), images::Format::Png, 100).ok());
                     let img = img.map(|i| egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &i));
                     return Box::new(move |app: &mut App, ctx: &egui::Context| match img {
-                        Ok(i) => { ctx.copy_image(i); app.cito.react(Act::Flash); app.say("Copiado como imagen") }
+                        Ok(i) => { app.copy_image(ctx, i, png); app.cito.react(Act::Flash); app.say("Copiado como imagen") }
                         Err(e) => app.failed(e),
                     })
                 }

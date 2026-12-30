@@ -79,6 +79,8 @@ pub struct App {
     settings_dirty: bool,
     shown: Screen,
     changed_at: f64,
+    #[cfg(target_os = "linux")]
+    pub way: Option<crate::ui::wayland::Wayland>,
 }
 
 impl App {
@@ -91,6 +93,8 @@ impl App {
         Self {
             screen: Screen::Home, ed: None, conv: Convert::default(), set, jobs: Jobs::new(&cc.egui_ctx), fonts, cito: Cito::default(), dialog: None, busy: None, shows: 0,
             thumbs: Default::default(), flight: None, reveal: None, flipping: None, late: vec![], toasts: vec![], party: None, pending: files, settings_dirty: false, shown: Screen::Home, changed_at: 0.0,
+            #[cfg(target_os = "linux")]
+            way: None,
         }
     }
 
@@ -198,6 +202,41 @@ impl App {
     fn remember_dir(&mut self, p: &std::path::Path) {
         self.set.last_dir = p.parent().map(Into::into);
         self.save_settings();
+    }
+
+    /// Si las imágenes se copian por la conexión de la ventana, que las quiere en PNG.
+    pub fn wants_png(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.way.is_some();
+        #[cfg(not(target_os = "linux"))]
+        return false;
+    }
+    /// Deja una imagen lista para pegar en otro programa.
+    pub fn copy_image(&mut self, ctx: &egui::Context, i: egui::ColorImage, png: Option<Vec<u8>>) {
+        #[cfg(target_os = "linux")]
+        if let (Some(w), Some(p)) = (&mut self.way, png) && w.copy(p) { return }
+        #[cfg(not(target_os = "linux"))]
+        drop(png);
+        ctx.copy_image(i);
+    }
+    /// Pide lo que haya copiado. Llega en un evento, igual que con Ctrl+V.
+    pub fn paste(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        if self.paste_image() { return }
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        ctx.request_repaint();
+    }
+    #[cfg(target_os = "linux")]
+    fn paste_image(&mut self) -> bool {
+        let Some(read) = self.way.as_ref().and_then(|w| w.image()) else { return false };
+        self.jobs.run(move || {
+            let i = read();
+            Box::new(move |app: &mut App, ctx: &egui::Context| if let Some(i) = i {
+                app.late.push(egui::Event::PasteImage(i.into()));
+                ctx.request_repaint();
+            })
+        });
+        true
     }
 
     /// Lo que se pega desde otros programas: archivos copiados o, si no hay hoja donde ponerla, una imagen suelta.
@@ -604,6 +643,8 @@ fn hasty(events: &[egui::Event]) -> Option<usize> {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_os = "linux")]
+        if self.way.as_mut().is_some_and(|w| w.tell(ctx, raw)) { self.paste_image(); }
         if !self.late.is_empty() { raw.events.splice(0..0, std::mem::take(&mut self.late)); }
         if let Some(k) = hasty(&raw.events) {
             self.late = raw.events.split_off(k);
@@ -708,7 +749,7 @@ fn keep(img: &egui::ColorImage) -> Result<PathBuf, String> {
     Ok(p)
 }
 /// Los archivos copiados en el explorador llegan como texto: una ruta por renglón, a veces entre comillas o como `file://`.
-fn pasted_files(t: &str) -> Option<Vec<PathBuf>> {
+pub(crate) fn pasted_files(t: &str) -> Option<Vec<PathBuf>> {
     let path = |l: &str| -> Option<PathBuf> {
         let l = l.trim().trim_matches('"');
         let Some(url) = l.strip_prefix("file://") else { return Some(l.into()) };

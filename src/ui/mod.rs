@@ -16,4 +16,6 @@ pub mod picker;
 pub mod props;
 pub mod stage;
 pub mod theme;
+#[cfg(target_os = "linux")]
+pub mod wayland;
 pub mod widgets;
