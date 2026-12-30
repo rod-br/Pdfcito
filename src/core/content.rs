@@ -1,0 +1,803 @@
+//! Intérprete de contenido PDF: encuentra los textos, imágenes y trazos de una página,
+//! y reescribe el flujo con los cambios pedidos (mover, escalar, recolorear, reemplazar, borrar).
+use super::model::{ObjEdit, Rgb};
+use super::{Msg, Res, fonts};
+use lopdf::content::{Content, Operation};
+use lopdf::{Dictionary, Document, Object, ObjectId};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+/// Matriz afín con la convención de PDF: `[x y 1] · M`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mat(pub [f64; 6]);
+impl Mat {
+    pub const ID: Mat = Mat([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    /// Aplica `self` primero y `o` después.
+    pub fn then(self, o: Mat) -> Mat {
+        let ([a, b, c, d, e, f], [g, h, i, j, k, l]) = (self.0, o.0);
+        Mat([a * g + b * i, a * h + b * j, c * g + d * i, c * h + d * j, e * g + f * i + k, e * h + f * j + l])
+    }
+    pub fn inv(self) -> Mat {
+        let [a, b, c, d, e, f] = self.0;
+        let det = a * d - b * c;
+        if det.abs() < 1e-12 {
+            return Mat::ID;
+        }
+        Mat([d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det])
+    }
+    pub fn at(self, x: f64, y: f64) -> (f64, f64) {
+        let [a, b, c, d, e, f] = self.0;
+        (a * x + c * y + e, b * x + d * y + f)
+    }
+    pub fn translate(x: f64, y: f64) -> Mat {
+        Mat([1.0, 0.0, 0.0, 1.0, x, y])
+    }
+    pub fn scale(x: f64, y: f64) -> Mat {
+        Mat([x, 0.0, 0.0, y, 0.0, 0.0])
+    }
+    pub fn op(self) -> Operation {
+        op("cm", &self.0)
+    }
+}
+
+pub fn num(v: f64) -> Object {
+    let r = (v * 1e5).round() / 1e5;
+    if r.fract() == 0.0 && r.abs() < 1e9 { Object::Integer(r as i64) } else { Object::Real(r as _) }
+}
+pub fn op(name: &str, args: &[f64]) -> Operation {
+    Operation::new(name, args.iter().map(|v| num(*v)).collect())
+}
+pub fn color_op(name: &str, c: Rgb) -> Operation {
+    op(name, &c.map(|v| v as f64 / 255.0))
+}
+
+/// Caja visible y rotación propia de una página del PDF.
+#[derive(Clone, Copy, Debug)]
+pub struct Geom {
+    pub bbox: [f64; 4],
+    pub rotate: i64,
+    /// Espacio de usuario del PDF → espacio base.
+    pub to_base: Mat,
+}
+
+fn inherited<'a>(doc: &'a Document, page: ObjectId, key: &[u8]) -> Option<&'a Object> {
+    let mut d = doc.get_dictionary(page).ok()?;
+    for _ in 0..64 {
+        if let Ok(o) = d.get_deref(key, doc) {
+            return Some(o);
+        }
+        d = d.get_deref(b"Parent", doc).ok()?.as_dict().ok()?;
+    }
+    None
+}
+
+fn floats(doc: &Document, o: &Object) -> Vec<f64> {
+    o.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|o| doc.dereference(o).ok().and_then(|(_, o)| o.as_float_f64().ok()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn geom(doc: &Document, page: ObjectId) -> Geom {
+    let rect = |k: &[u8]| -> Option<[f64; 4]> {
+        let v = floats(doc, inherited(doc, page, k)?);
+        (v.len() == 4).then(|| [v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])])
+    };
+    let m = rect(b"MediaBox").filter(|m| m[2] > m[0] && m[3] > m[1]).unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let mut b = m;
+    if let Some(c) = rect(b"CropBox") {
+        let i = [m[0].max(c[0]), m[1].max(c[1]), m[2].min(c[2]), m[3].min(c[3])];
+        if i[2] > i[0] && i[3] > i[1] {
+            b = i;
+        }
+    }
+    let rotate = inherited(doc, page, b"Rotate").and_then(|o| o.as_float_f64().ok()).unwrap_or(0.0) as i64;
+    let rotate = (rotate / 90 * 90).rem_euclid(360);
+    let [x0, y0, x1, y1] = b;
+    let to_base = Mat(match rotate {
+        90 => [0.0, 1.0, 1.0, 0.0, -y0, -x0],
+        180 => [-1.0, 0.0, 0.0, 1.0, x1, -y0],
+        270 => [0.0, -1.0, -1.0, 0.0, y1, x1],
+        _ => [1.0, 0.0, 0.0, -1.0, -x0, y1],
+    });
+    Geom { bbox: b, rotate, to_base }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ObjKind {
+    Text { text: String, font: String, size: f32, angle: f32 },
+    Image,
+    Path,
+}
+
+/// Algo que se puede tocar en la página original.
+#[derive(Clone, Debug)]
+pub struct Obj {
+    pub kind: ObjKind,
+    pub rect: [f32; 4],
+    pub color: Rgb,
+    /// Distancia del borde superior a la línea de base (sólo textos).
+    pub ascent: f32,
+    ops: Vec<usize>,
+}
+
+struct Show {
+    tm: Mat,
+    ctm: Mat,
+    font: Vec<u8>,
+    /// Tf, Tc, Tw, Tz, Tr, Ts
+    st: [f64; 6],
+    adv: f64,
+    fill: Vec<Operation>,
+    stroke: Vec<Operation>,
+}
+
+pub struct PageContent {
+    ops: Vec<Operation>,
+    pub resources: Dictionary,
+    pub objects: Vec<Obj>,
+    shows: HashMap<usize, Show>,
+    ctms: HashMap<usize, Mat>,
+    fonts: HashMap<Vec<u8>, Arc<Font>>,
+    geom: Geom,
+}
+
+struct Font {
+    name: String,
+    two: bool,
+    uni: HashMap<u32, String>,
+    widths: HashMap<u32, f64>,
+    dw: f64,
+    asc: f64,
+    desc: f64,
+    subset: bool,
+}
+
+impl Font {
+    fn load(doc: &Document, d: &Dictionary) -> Font {
+        let name_of = |d: &Dictionary, k: &[u8]| {
+            d.get_deref(k, doc).and_then(|o| o.as_name()).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default()
+        };
+        let two = name_of(d, b"Subtype") == "Type0";
+        let raw = name_of(d, b"BaseFont");
+        let subset = raw.len() > 7 && raw.as_bytes()[6] == b'+';
+        let name = if subset { raw[7..].to_string() } else { raw };
+        let mut f = Font { name, two, uni: HashMap::new(), widths: HashMap::new(), dw: 0.0, asc: 0.8, desc: -0.2, subset };
+        let desc_font = d
+            .get_deref(b"DescendantFonts", doc)
+            .and_then(|o| o.as_array())
+            .ok()
+            .and_then(|a| a.first())
+            .and_then(|o| doc.dereference(o).ok())
+            .and_then(|(_, o)| o.as_dict().ok());
+        let holder = desc_font.unwrap_or(d);
+        let descriptor = holder.get_deref(b"FontDescriptor", doc).and_then(|o| o.as_dict()).ok();
+        if let Some(fd) = descriptor {
+            let g = |k: &[u8]| fd.get_deref(k, doc).ok().and_then(|o| o.as_float_f64().ok());
+            if let Some(a) = g(b"Ascent").filter(|a| (300.0..1300.0).contains(a)) {
+                f.asc = a / 1000.0;
+            }
+            if let Some(a) = g(b"Descent").map(|a| -a.abs()).filter(|a| (-600.0..0.0).contains(a)) {
+                f.desc = a / 1000.0;
+            }
+            f.dw = g(b"MissingWidth").unwrap_or(0.0);
+        }
+        let enc = d.get_font_encoding(doc).ok();
+        if two {
+            f.dw = holder.get_deref(b"DW", doc).ok().and_then(|o| o.as_float_f64().ok()).unwrap_or(1000.0);
+            if let Ok(w) = holder.get_deref(b"W", doc).and_then(|o| o.as_array()) {
+                let w: Vec<&Object> = w.iter().filter_map(|o| doc.dereference(o).ok().map(|x| x.1)).collect();
+                let mut i = 0;
+                while i + 1 < w.len() {
+                    let first = w[i].as_float_f64().unwrap_or(0.0) as u32;
+                    if w[i + 1].as_array().is_ok() {
+                        for (k, v) in floats(doc, w[i + 1]).into_iter().enumerate() {
+                            f.widths.insert(first + k as u32, v);
+                        }
+                        i += 2;
+                    } else {
+                        let last = w[i + 1].as_float_f64().unwrap_or(0.0) as u32;
+                        let v = w.get(i + 2).and_then(|o| o.as_float_f64().ok()).unwrap_or(f.dw);
+                        for c in first..=last.min(first.saturating_add(65535)) {
+                            f.widths.insert(c, v);
+                        }
+                        i += 3;
+                    }
+                }
+            }
+            if let Some(e) = &enc {
+                // Sólo los códigos con ancho propio, más el rango común de fuentes chicas.
+                let codes: HashSet<u32> = f.widths.keys().copied().chain(0..4096).filter(|c| *c <= 0xFFFF).collect();
+                for c in codes {
+                    if let Ok(s) = e.bytes_to_string(&(c as u16).to_be_bytes()) {
+                        if !s.is_empty() && !s.contains(['\u{FFFD}', '\0']) {
+                            f.uni.insert(c, s);
+                        }
+                    }
+                }
+            }
+        } else {
+            if let Some(e) = &enc {
+                for c in 0..=255u32 {
+                    if let Ok(s) = e.bytes_to_string(&[c as u8]) {
+                        if !s.is_empty() && !s.contains('\u{FFFD}') {
+                            f.uni.insert(c, s);
+                        }
+                    }
+                }
+            }
+            let first = d.get_deref(b"FirstChar", doc).ok().and_then(|o| o.as_float_f64().ok()).unwrap_or(0.0) as u32;
+            // Las Type3 miden en su propia escala.
+            let k = d.get_deref(b"FontMatrix", doc).ok().and_then(|o| floats(doc, o).first().copied()).map_or(1.0, |m| m * 1000.0);
+            match d.get_deref(b"Widths", doc) {
+                Ok(o) => {
+                    for (i, w) in floats(doc, o).into_iter().enumerate() {
+                        f.widths.insert(first + i as u32, w * k);
+                    }
+                }
+                Err(_) => {
+                    // Las 14 fuentes estándar no traen anchos: Liberation mide igual.
+                    let face = fonts::face(&fonts::similar(&f.name));
+                    for (c, s) in &f.uni {
+                        f.widths.insert(*c, fonts::width(&face, 1000.0, s) as f64);
+                    }
+                }
+            }
+        }
+        f
+    }
+    fn codes<'a>(&'a self, s: &'a [u8]) -> impl Iterator<Item = u32> + 'a {
+        s.chunks(if self.two { 2 } else { 1 }).map(|c| c.iter().fold(0u32, |a, b| a << 8 | *b as u32))
+    }
+    fn width(&self, c: u32) -> f64 {
+        self.widths.get(&c).copied().unwrap_or(self.dw)
+    }
+}
+
+#[derive(Clone)]
+struct Gs {
+    ctm: Mat,
+    fill: Rgb,
+    stroke: Rgb,
+    fill_ops: Vec<Operation>,
+    stroke_ops: Vec<Operation>,
+    tint: [bool; 2],
+    lw: f64,
+    font: Vec<u8>,
+    fs: f64,
+    tc: f64,
+    tw: f64,
+    tz: f64,
+    tl: f64,
+    tr: f64,
+    ts: f64,
+}
+
+fn rgb_of(v: &[f64], tint: bool) -> Option<Rgb> {
+    let q = |x: f64| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some(match v {
+        [g] => [q(if tint { 1.0 - g } else { *g }); 3],
+        [r, g, b] => [q(*r), q(*g), q(*b)],
+        [c, m, y, k] => [c, m, y].map(|x| q((1.0 - x) * (1.0 - k))),
+        _ => return None,
+    })
+}
+
+const CATEGORIES: [&[u8]; 7] =
+    [b"Font", b"XObject", b"ExtGState", b"ColorSpace", b"Shading", b"Pattern", b"Properties"];
+
+fn flat_resources(doc: &Document, o: Option<&Object>) -> Dictionary {
+    let mut out = Dictionary::new();
+    if let Some(d) = o.and_then(|o| o.as_dict().ok()) {
+        for (k, v) in d.iter() {
+            let v = doc.dereference(v).map(|x| x.1).unwrap_or(v);
+            out.set(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+fn lookup<'a>(doc: &'a Document, res: &'a Dictionary, cat: &[u8], name: &[u8]) -> Option<&'a Object> {
+    res.get(cat).ok()?.as_dict().ok()?.get_deref(name, doc).ok()
+}
+
+/// Reemplaza los formularios (`Do` de un Form XObject) por su contenido, para poder editarlo.
+fn inline_forms(doc: &Document, ops: Vec<Operation>, res: &mut Dictionary, count: &mut usize, depth: usize) -> Vec<Operation> {
+    let sensitive = ops.iter().any(|o| {
+        o.operator == "gs"
+            && o.operands.first().and_then(|n| n.as_name().ok()).and_then(|n| lookup(doc, res, b"ExtGState", n)).and_then(|g| g.as_dict().ok()).is_some_and(|g| {
+                let alpha = |k: &[u8]| g.get_deref(k, doc).ok().and_then(|o| o.as_float_f64().ok()).is_some_and(|a| a < 1.0);
+                alpha(b"ca") || alpha(b"CA") || g.get_deref(b"SMask", doc).is_ok_and(|m| m.as_dict().is_ok())
+            })
+    });
+    let mut out = Vec::with_capacity(ops.len());
+    for o in ops {
+        let form = (o.operator == "Do" && depth < 6 && *count < 400)
+            .then(|| o.operands.first()?.as_name().ok().and_then(|n| lookup(doc, res, b"XObject", n))?.as_stream().ok())
+            .flatten()
+            .filter(|s| {
+                s.dict.get_deref(b"Subtype", doc).and_then(|n| n.as_name()).is_ok_and(|n| n == b"Form")
+                    && !s.dict.has(b"OC")
+                    && !(sensitive && s.dict.has(b"Group"))
+            })
+            .and_then(|s| Content::decode(&s.get_plain_content().ok()?).ok().map(|c| (s.dict.clone(), c.operations)));
+        let Some((dict, inner)) = form else {
+            out.push(o);
+            continue;
+        };
+        *count += 1;
+        let prefix = format!("Fx{count}_");
+        let own = dict.get_deref(b"Resources", doc).ok().cloned();
+        let has_own = own.is_some();
+        let mut fres = if has_own { flat_resources(doc, own.as_ref()) } else { res.clone() };
+        let inner = inline_forms(doc, inner, &mut fres, count, depth + 1);
+        let rename = |n: &mut Object, cat: &[u8]| {
+            if let Object::Name(b) = n {
+                if fres.get(cat).and_then(|d| d.as_dict()).is_ok_and(|d| d.has(b)) {
+                    *b = [prefix.as_bytes(), b].concat();
+                }
+            }
+        };
+        out.push(Operation::new("q", vec![]));
+        if let Ok(m) = dict.get_deref(b"Matrix", doc) {
+            let m = floats(doc, m);
+            if m.len() == 6 {
+                out.push(op("cm", &m));
+            }
+        }
+        if let Ok(b) = dict.get_deref(b"BBox", doc) {
+            let b = floats(doc, b);
+            if b.len() == 4 {
+                out.extend([op("re", &[b[0], b[1], b[2] - b[0], b[3] - b[1]]), op("W", &[]), op("n", &[])]);
+            }
+        }
+        let mut open = 0i32;
+        for mut i in inner {
+            match i.operator.as_str() {
+                "q" => open += 1,
+                "Q" if open == 0 => continue,
+                "Q" => open -= 1,
+                "Tf" => i.operands.iter_mut().take(1).for_each(|n| rename(n, b"Font")),
+                "Do" => i.operands.iter_mut().take(1).for_each(|n| rename(n, b"XObject")),
+                "gs" => i.operands.iter_mut().take(1).for_each(|n| rename(n, b"ExtGState")),
+                "cs" | "CS" => i.operands.iter_mut().take(1).for_each(|n| rename(n, b"ColorSpace")),
+                "sh" => i.operands.iter_mut().take(1).for_each(|n| rename(n, b"Shading")),
+                "scn" | "SCN" => i.operands.iter_mut().for_each(|n| rename(n, b"Pattern")),
+                "BDC" | "DP" => i.operands.iter_mut().skip(1).for_each(|n| rename(n, b"Properties")),
+                _ => {}
+            }
+            out.push(i);
+        }
+        (0..=open).for_each(|_| out.push(Operation::new("Q", vec![])));
+        for cat in CATEGORIES {
+            let Some(src) = fres.get(cat).and_then(|d| d.as_dict()).ok().cloned() else { continue };
+            if !res.has(cat) {
+                res.set(cat, Dictionary::new());
+            }
+            if let Ok(dst) = res.get_mut(cat).and_then(|d| d.as_dict_mut()) {
+                for (k, v) in src.iter() {
+                    dst.set([prefix.as_bytes(), k].concat(), v.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn page_id(doc: &Document, index: usize) -> Res<ObjectId> {
+    doc.page_iter().nth(index).ok_or_else(|| format!("La página {} no existe", index + 1))
+}
+
+/// Texto en construcción: varios `Tj` seguidos que visualmente son un renglón.
+struct Run {
+    obj: Obj,
+    font: Vec<u8>,
+    dir: (f64, f64),
+    end: (f64, f64),
+    size: f64,
+}
+
+impl PageContent {
+    pub fn load(doc: &Document, index: usize) -> Res<PageContent> {
+        let page = page_id(doc, index)?;
+        let geom = geom(doc, page);
+        let ops = Content::decode(&doc.get_page_content(page)).msg("Contenido ilegible")?.operations;
+        let mut resources = flat_resources(doc, inherited(doc, page, b"Resources"));
+        let ops = inline_forms(doc, ops, &mut resources, &mut 0, 0);
+        let mut pc = PageContent {
+            ops,
+            resources,
+            objects: vec![],
+            shows: HashMap::new(),
+            ctms: HashMap::new(),
+            fonts: HashMap::new(),
+            geom,
+        };
+        pc.interpret(doc);
+        Ok(pc)
+    }
+
+    fn interpret(&mut self, doc: &Document) {
+        let base = self.geom.to_base;
+        let mut gs = Gs {
+            ctm: Mat::ID, fill: [0; 3], stroke: [0; 3], fill_ops: vec![], stroke_ops: vec![], tint: [false; 2],
+            lw: 1.0, font: vec![], fs: 0.0, tc: 0.0, tw: 0.0, tz: 1.0, tl: 0.0, tr: 0.0, ts: 0.0,
+        };
+        let mut stack: Vec<Gs> = vec![];
+        let (mut tm, mut lm) = (Mat::ID, Mat::ID);
+        let mut run: Option<Run> = None;
+        let mut path: Option<(usize, Vec<(f64, f64)>)> = None;
+        let (mut cur, mut clip) = ((0.0, 0.0), false);
+        let ops = std::mem::take(&mut self.ops);
+
+        for (i, o) in ops.iter().enumerate() {
+            let a: Vec<f64> = o.operands.iter().filter_map(|x| x.as_float_f64().ok()).collect();
+            let n = |k: usize| a.get(k).copied().unwrap_or(0.0);
+            let name = || o.operands.last().and_then(|x| x.as_name().ok());
+            let mut point = |x: f64, y: f64| {
+                path.get_or_insert_with(|| (i, vec![])).1.push(gs.ctm.then(base).at(x, y));
+            };
+            match o.operator.as_str() {
+                "q" => stack.push(gs.clone()),
+                "Q" => gs = stack.pop().unwrap_or(gs),
+                "cm" if a.len() == 6 => gs.ctm = Mat([a[0], a[1], a[2], a[3], a[4], a[5]]).then(gs.ctm),
+                "w" => gs.lw = n(0),
+                "cs" | "CS" => {
+                    let k = (o.operator == "CS") as usize;
+                    gs.tint[k] = name().and_then(|n| lookup(doc, &self.resources, b"ColorSpace", n)).and_then(|c| c.as_array().ok()).is_some_and(|c| {
+                        c.first().and_then(|n| n.as_name().ok()).is_some_and(|n| n == b"Separation")
+                    });
+                    let ops = vec![o.clone()];
+                    if k == 0 { (gs.fill, gs.fill_ops) = ([0; 3], ops) } else { (gs.stroke, gs.stroke_ops) = ([0; 3], ops) }
+                }
+                "g" | "rg" | "k" => {
+                    gs.fill = rgb_of(&a, false).unwrap_or(gs.fill);
+                    gs.fill_ops = vec![o.clone()];
+                }
+                "G" | "RG" | "K" => {
+                    gs.stroke = rgb_of(&a, false).unwrap_or(gs.stroke);
+                    gs.stroke_ops = vec![o.clone()];
+                }
+                "sc" | "scn" => {
+                    gs.fill = rgb_of(&a, gs.tint[0]).unwrap_or(gs.fill);
+                    gs.fill_ops.truncate(1);
+                    gs.fill_ops.push(o.clone());
+                }
+                "SC" | "SCN" => {
+                    gs.stroke = rgb_of(&a, gs.tint[1]).unwrap_or(gs.stroke);
+                    gs.stroke_ops.truncate(1);
+                    gs.stroke_ops.push(o.clone());
+                }
+                "m" | "l" => { point(n(0), n(1)); cur = (n(0), n(1)) }
+                "c" => { point(n(0), n(1)); point(n(2), n(3)); point(n(4), n(5)); cur = (n(4), n(5)) }
+                "v" | "y" => { point(n(0), n(1)); point(n(2), n(3)); cur = (n(2), n(3)) }
+                "re" => {
+                    let (x, y, w, h) = (n(0), n(1), n(2), n(3));
+                    point(x, y); point(x + w, y); point(x + w, y + h); point(x, y + h);
+                    cur = (x, y);
+                }
+                "h" => point(cur.0, cur.1),
+                "W" | "W*" => clip = true,
+                "n" => { path = None; clip = false }
+                "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+                    if let (Some((start, pts)), false) = (path.take(), clip) {
+                        let strokes = !matches!(o.operator.as_str(), "f" | "F" | "f*");
+                        let pad = if strokes { (gs.lw * gs.ctm.0[0].hypot(gs.ctm.0[1]) / 2.0).max(0.3) } else { 0.0 };
+                        let color = if o.operator.eq_ignore_ascii_case("s") { gs.stroke } else { gs.fill };
+                        self.ctms.insert(start, gs.ctm);
+                        self.objects.push(Obj { kind: ObjKind::Path, rect: bounds(&pts, pad), color, ascent: 0.0, ops: (start..=i).collect() });
+                    }
+                    clip = false;
+                }
+                "Do" | "BI" => {
+                    let image = o.operator == "BI" || name().and_then(|n| lookup(doc, &self.resources, b"XObject", n)).is_some();
+                    if image {
+                        let m = gs.ctm.then(base);
+                        let form = name()
+                            .and_then(|n| lookup(doc, &self.resources, b"XObject", n))
+                            .and_then(|x| x.as_stream().ok())
+                            .filter(|_| o.operator == "Do")
+                            .filter(|s| s.dict.get_deref(b"Subtype", doc).and_then(|n| n.as_name()).is_ok_and(|n| n == b"Form"));
+                        let (m, b) = match form {
+                            Some(s) => {
+                                let f = |k: &[u8]| s.dict.get_deref(k, doc).map(|o| floats(doc, o)).unwrap_or_default();
+                                let (fm, bb) = (f(b"Matrix"), f(b"BBox"));
+                                let m = if fm.len() == 6 { Mat([fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]]).then(m) } else { m };
+                                (m, if bb.len() == 4 { [bb[0], bb[1], bb[2], bb[3]] } else { [0.0; 4] })
+                            }
+                            None => (m, [0.0, 0.0, 1.0, 1.0]),
+                        };
+                        let pts = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])].map(|p| m.at(p.0, p.1));
+                        self.ctms.insert(i, gs.ctm);
+                        self.objects.push(Obj { kind: ObjKind::Image, rect: bounds(&pts, 0.0), color: [128; 3], ascent: 0.0, ops: vec![i] });
+                    }
+                }
+                "BT" => (tm, lm) = (Mat::ID, Mat::ID),
+                "Tc" => gs.tc = n(0),
+                "Tw" => gs.tw = n(0),
+                "Tz" => gs.tz = n(0) / 100.0,
+                "TL" => gs.tl = n(0),
+                "Tr" => gs.tr = n(0),
+                "Ts" => gs.ts = n(0),
+                "Tf" => {
+                    gs.font = o.operands.first().and_then(|x| x.as_name().ok()).unwrap_or_default().to_vec();
+                    gs.fs = n(0);
+                    if !self.fonts.contains_key(&gs.font) {
+                        let f = lookup(doc, &self.resources, b"Font", &gs.font)
+                            .and_then(|d| d.as_dict().ok())
+                            .map(|d| Font::load(doc, d))
+                            .unwrap_or_else(|| Font::load(doc, &Dictionary::new()));
+                        self.fonts.insert(gs.font.clone(), Arc::new(f));
+                    }
+                }
+                "Td" | "TD" => {
+                    if o.operator == "TD" { gs.tl = -n(1) }
+                    lm = Mat::translate(n(0), n(1)).then(lm);
+                    tm = lm;
+                }
+                "Tm" if a.len() == 6 => { lm = Mat([a[0], a[1], a[2], a[3], a[4], a[5]]); tm = lm }
+                "T*" => { lm = Mat::translate(0.0, -gs.tl).then(lm); tm = lm }
+                "Tj" | "TJ" | "'" | "\"" => {
+                    if o.operator == "\"" { gs.tw = n(0); gs.tc = n(1) }
+                    if matches!(o.operator.as_str(), "'" | "\"") {
+                        lm = Mat::translate(0.0, -gs.tl).then(lm);
+                        tm = lm;
+                    }
+                    let Some(font) = self.fonts.get(&gs.font).cloned() else { continue };
+                    let single;
+                    let parts: &[Object] = match o.operands.last() {
+                        Some(Object::Array(v)) => v,
+                        Some(s) => { single = [s.clone()]; &single }
+                        None => continue,
+                    };
+                    let (mut tx, mut text) = (0.0, String::new());
+                    for p in parts {
+                        if let Ok(v) = p.as_float_f64() {
+                            tx -= v / 1000.0 * gs.fs * gs.tz;
+                            if v < -180.0 && !text.is_empty() && !text.ends_with(' ') { text.push(' ') }
+                        } else if let Ok(s) = p.as_str() {
+                            for c in font.codes(s) {
+                                let space = if c == 32 && !font.two { gs.tw } else { 0.0 };
+                                tx += (font.width(c) / 1000.0 * gs.fs + gs.tc + space) * gs.tz;
+                                if let Some(u) = font.uni.get(&c) { text.push_str(u) }
+                            }
+                        }
+                    }
+                    self.shows.insert(i, Show {
+                        tm, ctm: gs.ctm, font: gs.font.clone(),
+                        st: [gs.fs, gs.tc, gs.tw, gs.tz, gs.tr, gs.ts], adv: tx,
+                        fill: gs.fill_ops.clone(), stroke: gs.stroke_ops.clone(),
+                    });
+                    let m = tm.then(gs.ctm).then(base);
+                    let (o0, o1) = (m.at(0.0, gs.ts), m.at(tx, gs.ts));
+                    let (lo, hi) = (gs.ts + font.desc * gs.fs, gs.ts + font.asc * gs.fs);
+                    let pts = [m.at(0.0, lo), m.at(tx, lo), m.at(tx, hi), m.at(0.0, hi)];
+                    let size = m.0[2].hypot(m.0[3]) * gs.fs.abs();
+                    let len = m.0[0].hypot(m.0[1]).max(1e-9);
+                    let dir = (m.0[0] / len, m.0[1] / len);
+                    tm = Mat::translate(tx, 0.0).then(tm);
+                    // Texto invisible (capa OCR) o vacío: no se ofrece para editar.
+                    if gs.tr == 3.0 || size < 0.5 || (text.trim().is_empty() && !font.uni.is_empty()) {
+                        if let Some(r) = run.as_mut().filter(|r| r.font == gs.font && !text.is_empty()) {
+                            let d = (o0.0 - r.end.0, o0.1 - r.end.1);
+                            if gs.tr != 3.0 && (d.0 * dir.1 - d.1 * dir.0).abs() < size * 0.2 && (d.0 * dir.0 + d.1 * dir.1).abs() < size && !r.obj_text().ends_with(' ') {
+                                r.obj_text().push(' ');
+                                r.obj.ops.push(i);
+                                r.end = o1;
+                            }
+                        }
+                        continue;
+                    }
+                    let color = if gs.tr == 1.0 { gs.stroke } else { gs.fill };
+                    let b = bounds(&pts, 0.0);
+                    if let Some(r) = &mut run {
+                        let d = (o0.0 - r.end.0, o0.1 - r.end.1);
+                        let along = d.0 * dir.0 + d.1 * dir.1;
+                        let across = (d.0 * dir.1 - d.1 * dir.0).abs();
+                        let same = r.font == gs.font && r.obj.color == color && (r.size - size).abs() < 0.05
+                            && (r.dir.0 - dir.0).abs() + (r.dir.1 - dir.1).abs() < 0.01;
+                        if same && across < size * 0.1 && (-0.4 * size..0.9 * size).contains(&along) {
+                            if along > size * 0.16 && !r.obj_text().ends_with(' ') && !text.starts_with(' ') {
+                                r.obj_text().push(' ');
+                            }
+                            r.obj_text().push_str(&text);
+                            r.obj.ops.push(i);
+                            r.obj.rect = union(r.obj.rect, b);
+                            r.end = o1;
+                            continue;
+                        }
+                        self.objects.extend(run.take().map(|r| r.obj));
+                    }
+                    let angle = dir.1.atan2(dir.0).to_degrees() as f32;
+                    run = Some(Run {
+                        obj: Obj { kind: ObjKind::Text { text, font: font.name.clone(), size: size as f32, angle }, rect: b, color, ascent: (font.asc * size) as f32, ops: vec![i] },
+                        font: gs.font.clone(), dir, end: o1, size,
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.objects.extend(run.map(|r| r.obj));
+        self.ops = ops;
+    }
+
+    /// Codifica `text` con la fuente original, si todos los caracteres existen en ella.
+    fn encode(&self, res: &[u8], text: &str) -> Option<Vec<Object>> {
+        let font = self.fonts.get(res)?;
+        let mut rev: BTreeMap<&str, u32> = BTreeMap::new();
+        if !font.subset && !font.two {
+            for (c, u) in font.uni.iter().filter(|(c, _)| font.widths.get(c).is_some_and(|w| *w > 0.0)) {
+                rev.insert(u, *c);
+            }
+        }
+        // En una fuente recortada sólo es seguro lo que ya aparece dibujado en la página.
+        for (i, s) in self.shows.iter().filter(|(_, s)| s.font == res) {
+            let _ = s;
+            let mut add = |b: &[u8]| {
+                for c in font.codes(b) {
+                    if let Some(u) = font.uni.get(&c) { rev.insert(u, c); }
+                }
+            };
+            match self.ops[*i].operands.last() {
+                Some(Object::Array(v)) => v.iter().filter_map(|o| o.as_str().ok()).for_each(&mut add),
+                Some(o) => o.as_str().into_iter().for_each(&mut add),
+                None => {}
+            }
+        }
+        let mut out: Vec<Object> = vec![];
+        let mut buf: Vec<u8> = vec![];
+        for ch in text.chars() {
+            let mut b = [0; 4];
+            match rev.get(&*ch.encode_utf8(&mut b)) {
+                Some(c) if font.two => buf.extend((*c as u16).to_be_bytes()),
+                Some(c) => buf.push(*c as u8),
+                None if ch == ' ' => {
+                    out.push(Object::string_literal(std::mem::take(&mut buf)));
+                    out.push(num(-270.0));
+                }
+                None => return None,
+            }
+        }
+        out.push(Object::string_literal(buf));
+        Some(out)
+    }
+
+    /// ¿Se puede escribir esto con la fuente original del objeto?
+    pub fn can_encode(&self, obj: usize, text: &str) -> bool {
+        let show = self.objects.get(obj).and_then(|o| self.shows.get(o.ops.first()?));
+        show.is_some_and(|s| self.encode(&s.font, text).is_some())
+    }
+
+    /// Flujo de contenido con las ediciones aplicadas.
+    pub fn rewrite(&self, edits: &[ObjEdit]) -> Res<Vec<u8>> {
+        let mut plan: HashMap<usize, (usize, &ObjEdit)> = HashMap::new();
+        for e in edits.iter().filter(|e| !e.is_noop()) {
+            if let Some(o) = self.objects.get(e.obj) {
+                plan.extend(o.ops.iter().map(|i| (*i, (e.obj, e))));
+            }
+        }
+        let b = self.geom.to_base;
+        let mut out = Vec::with_capacity(self.ops.len() + 64);
+        let mut after: Vec<Operation> = vec![];
+        let mut i = 0;
+        while i < self.ops.len() {
+            let o = &self.ops[i];
+            let Some((id, e)) = plan.get(&i) else {
+                out.push(o.clone());
+                if o.operator == "ET" { out.append(&mut after) }
+                i += 1;
+                continue;
+            };
+            let obj = &self.objects[*id];
+            let (rx, ry) = (obj.rect[0] as f64, obj.rect[1] as f64);
+            let eb = Mat::translate(-rx, -ry)
+                .then(Mat::scale(e.s.0 as f64, e.s.1 as f64))
+                .then(Mat::translate(rx + e.d.0 as f64, ry + e.d.1 as f64));
+            let user = b.then(eb).then(b.inv());
+            let local = |ctm: Mat| ctm.then(user).then(ctm.inv()).op();
+            if let Some(s) = self.shows.get(&i) {
+                // En su lugar queda sólo el avance, así el texto que sigue no se mueve.
+                if o.operator == "\"" && o.operands.len() == 3 {
+                    out.push(Operation::new("Tw", vec![o.operands[0].clone()]));
+                    out.push(Operation::new("Tc", vec![o.operands[1].clone()]));
+                }
+                if matches!(o.operator.as_str(), "'" | "\"") { out.push(op("T*", &[])) }
+                let unit = s.st[0] * s.st[3];
+                if unit.abs() > 1e-9 {
+                    out.push(Operation::new("TJ", vec![Object::Array(vec![num(-s.adv / unit * 1000.0)])]));
+                }
+                let first = obj.ops.first() == Some(&i);
+                if !e.delete && (e.text.is_none() || first) {
+                    let shown = match &e.text {
+                        Some(t) => self.encode(&s.font, t).ok_or("Falta un carácter en la fuente original")?,
+                        None => match o.operands.last() {
+                            Some(Object::Array(v)) => v.clone(),
+                            Some(s) => vec![s.clone()],
+                            None => vec![],
+                        },
+                    };
+                    after.extend([op("q", &[]), local(s.ctm)]);
+                    after.extend(s.fill.iter().chain(&s.stroke).cloned());
+                    if let Some(c) = e.color { after.extend([color_op("rg", c), color_op("RG", c)]) }
+                    after.push(op("BT", &[]));
+                    after.push(Operation::new("Tf", vec![Object::Name(s.font.clone()), num(s.st[0])]));
+                    after.extend([op("Tc", &[s.st[1]]), op("Tw", &[s.st[2]]), op("Tz", &[s.st[3] * 100.0])]);
+                    after.extend([op("Tr", &[s.st[4]]), op("Ts", &[s.st[5]]), op("Tm", &s.tm.0)]);
+                    after.push(Operation::new("TJ", vec![Object::Array(shown)]));
+                    after.extend([op("ET", &[]), op("Q", &[])]);
+                }
+                i += 1;
+            } else {
+                let end = *obj.ops.last().unwrap();
+                if !e.delete {
+                    out.extend([op("q", &[]), local(self.ctms[&i])]);
+                    if let Some(c) = e.color { out.extend([color_op("rg", c), color_op("RG", c)]) }
+                    out.extend(self.ops[i..=end].iter().cloned());
+                    out.push(op("Q", &[]));
+                }
+                i = end + 1;
+            }
+        }
+        out.append(&mut after);
+        Content { operations: out }.encode().msg("No pude escribir el contenido")
+    }
+
+    /// Texto de la página, en orden de lectura aproximado.
+    pub fn text(&self) -> String {
+        let mut v: Vec<(&[f32; 4], &str)> = self
+            .objects
+            .iter()
+            .filter_map(|o| match &o.kind {
+                ObjKind::Text { text, .. } => Some((&o.rect, text.as_str())),
+                _ => None,
+            })
+            .collect();
+        v.sort_by(|a, b| a.0[1].total_cmp(&b.0[1]));
+        let mut lines: Vec<Vec<(&[f32; 4], &str)>> = vec![];
+        for t in v {
+            match lines.last_mut() {
+                Some(l) if (l[0].0[1] - t.0[1]).abs() < l[0].0[3] * 0.5 => l.push(t),
+                _ => lines.push(vec![t]),
+            }
+        }
+        let mut out = String::new();
+        let mut bottom = f32::MAX;
+        for mut l in lines {
+            l.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+            if l[0].0[1] - bottom > l[0].0[3] * 0.8 { out.push('\n') }
+            bottom = l[0].0[1] + l[0].0[3];
+            let mut x = f32::NEG_INFINITY;
+            for (r, t) in l {
+                if x > f32::NEG_INFINITY && !out.ends_with(' ') && r[0] - x > r[3] * 0.1 { out.push(' ') }
+                out.push_str(t);
+                x = r[0] + r[2];
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+impl Run {
+    fn obj_text(&mut self) -> &mut String {
+        match &mut self.obj.kind {
+            ObjKind::Text { text, .. } => text,
+            _ => unreachable!("un Run siempre es texto"),
+        }
+    }
+}
+
+fn bounds(pts: &[(f64, f64)], pad: f64) -> [f32; 4] {
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for (x, y) in pts {
+        (x0, y0, x1, y1) = (x0.min(*x), y0.min(*y), x1.max(*x), y1.max(*y));
+    }
+    [(x0 - pad) as f32, (y0 - pad) as f32, (x1 - x0 + 2.0 * pad) as f32, (y1 - y0 + 2.0 * pad) as f32]
+}
+fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let (x, y) = (a[0].min(b[0]), a[1].min(b[1]));
+    [x, y, (a[0] + a[2]).max(b[0] + b[2]) - x, (a[1] + a[3]).max(b[1] + b[3]) - y]
+}
