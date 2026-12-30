@@ -123,6 +123,12 @@ impl Gone {
     fn new(page: u64, el: Element, born: f64, dust: bool) -> Self { Self { page, rect: el.rect, angle: el.angle, el: Some(el), born, dust } }
 }
 
+/// Un cambio que se mira antes de elegirlo.
+pub enum Trial {
+    Blend(Blend),
+    Font(String),
+}
+
 /// Objetos originales que se dibujan sueltos sobre la hoja sin ellos.
 struct Lift {
     page: u64,
@@ -167,8 +173,8 @@ pub struct Canvas {
     pub zoom_to: f32,
     /// Capa señalada desde el panel.
     pub point: Option<(u64, Sel)>,
-    /// Modo de fusión que se está probando en una capa, sin aplicarlo.
-    pub trial: Option<(u64, Blend)>,
+    /// Lo que se está probando en una capa desde una lista, sin aplicarlo.
+    pub trial: Option<(u64, Trial)>,
     /// Capa de más que se está probando arriba de una hoja.
     pub extra: Option<(u64, Element)>,
     /// Dónde ataja Cito lo que se borra, y el tamaño del bollo cuando llega.
@@ -843,7 +849,13 @@ impl Canvas {
         let put = |b: &mut Brush, e: &Element| {
             if e.id == hidden || !p.shown(e) { return }
             let (tf, e, a) = self.moved(tf, e, now);
-            let mode = self.trial.filter(|t| t.0 == e.id).map_or(e.mode(), |t| t.1);
+            let mut mode = e.mode();
+            let mut e = e;
+            match self.trial.as_ref().filter(|t| t.0 == e.id).map(|t| &t.1) {
+                Some(Trial::Blend(b)) => mode = *b,
+                Some(Trial::Font(f)) => if let Kind::Text { style, .. } = &mut e.to_mut().kind { style.font = f.clone() },
+                None => {}
+            }
             b.layer(q, tf, &e, mode, e.opacity * alpha * a);
         };
         let (under, over) = p.elements.split_at(p.below());

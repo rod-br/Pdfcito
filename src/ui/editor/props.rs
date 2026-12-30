@@ -1,7 +1,7 @@
 //! Propiedades: cambia según lo que esté elegido o la herramienta en uso.
 use super::past::glyph;
 use super::*;
-use crate::ui::canvas::Side;
+use crate::ui::canvas::{Side, Trial};
 use crate::ui::fx;
 
 const MM: f32 = 0.352_778;
@@ -27,7 +27,7 @@ impl Editor {
             ui.add_space((1.0 - a) * 10.0);
             let edit = self.canvas.mode == Mode::Edit;
             match (self.canvas.only(), self.canvas.tool) {
-                (Some(Sel::El(id)), _) if edit => self.element_panel(ui, id),
+                (Some(Sel::El(id)), _) if edit => self.element_panel(&mut app.fonts, ui, id),
                 (Some(Sel::Obj(o)), _) if edit => self.object_panel(ui, o),
                 _ if edit && self.canvas.sel.len() > 1 => self.many_panel(ui),
                 (_, t) if edit && !matches!(t, Tool::Select | Tool::Hand) => self.tool_panel(app, ui, t),
@@ -45,7 +45,7 @@ impl Editor {
             Tool::Text => {
                 widgets::title(ui, "Texto");
                 widgets::muted(ui, "Hacé clic en la hoja y escribí.");
-                text_style(ui, &mut s.text, &mut self.font_filter);
+                text_style(ui, &mut s.text, &mut self.font_filter, &mut app.fonts);
             }
             Tool::Marker => {
                 widgets::title(ui, "Resaltador");
@@ -95,7 +95,7 @@ impl Editor {
         });
     }
 
-    fn element_panel(&mut self, ui: &mut Ui, eid: u64) {
+    fn element_panel(&mut self, fonts: &mut Fonts, ui: &mut Ui, eid: u64) {
         let Some(pi) = self.canvas.page_of(&self.doc) else { return };
         let Some(e) = self.doc.pages[pi].elements.iter_mut().find(|e| e.id == eid) else { return };
         let mut ch = false;
@@ -117,7 +117,9 @@ impl Editor {
             }
             Kind::Text { text, style } => {
                 ch |= ui.add(egui::TextEdit::multiline(text).desired_rows(2).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8))).changed();
-                ch |= text_style(ui, style, &mut self.font_filter);
+                let (c, over) = text_style(ui, style, &mut self.font_filter, fonts);
+                ch |= c;
+                if let Some(f) = over { self.canvas.trial = Some((e.id, Trial::Font(f))) }
                 if ch { e.rect[3] = export::text_height(style, text, e.rect[2]) }
                 self.canvas.style.text = style.clone();
             }
@@ -151,7 +153,7 @@ impl Editor {
                 let mut b = e.mode();
                 let (picked, over) = blend_box(ui, "fusion", &mut b, ui.available_width());
                 if picked { e.blend = Some(b); ch = true }
-                if let Some(b) = over { self.canvas.trial = Some((e.id, b)) }
+                if let Some(b) = over { self.canvas.trial = Some((e.id, Trial::Blend(b))) }
                 if whole { return }
                 let framed = matches!(e.kind, Kind::Image { .. });
                 if framed || matches!(e.kind, Kind::Shape { shape: ShapeKind::Rect, .. }) {
@@ -320,7 +322,7 @@ impl Editor {
                 co = widgets::number(ui, "", &mut o, 0.0..=100.0, " %", 92.0);
             });
         }
-        if let (Some(b), [id]) = (over, &ids[..]) { self.canvas.trial = Some((*id, b)) }
+        if let (Some(b), [id]) = (over, &ids[..]) { self.canvas.trial = Some((*id, Trial::Blend(b))) }
         if !(co || cb) { return }
         let sel = self.canvas.sel.clone();
         let p = &mut self.doc.pages[i];
@@ -555,12 +557,18 @@ fn fill_row(ui: &mut Ui, fill: &mut Option<Rgb>) -> bool {
     ch
 }
 
-fn text_style(ui: &mut Ui, s: &mut TextStyle, filter: &mut String) -> bool {
+/// Letra, tamaño y color. También dice qué fuente se está mirando en la lista, para probarla en la hoja.
+fn text_style(ui: &mut Ui, s: &mut TextStyle, filter: &mut String, fonts: &mut Fonts) -> (bool, Option<String>) {
     let mut ch = false;
     let (fam, mut bold, mut italic) = { let (f, b, i) = docfonts::split(&s.font); (f.to_string(), b, i) };
-    let mut pick = None;
+    let (mut pick, mut over) = (None, None);
+    let (ctx, looked) = (ui.ctx().clone(), Id::unique("fuente-mirada"));
+    let now = ctx.input(|i| i.time);
     egui::ComboBox::from_id_salt("fuente").width(ui.available_width() - 4.0).height(320.0).selected_text(&fam).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui, |ui| {
-        ui.add(egui::TextEdit::singleline(filter).hint_text("Buscar fuente"));
+        let r = ui.add(egui::TextEdit::singleline(filter).hint_text("Buscar fuente"));
+        // Se abre lista para escribir, y Enter se queda con la primera.
+        if !ui.data(|d| d.get_temp(looked.with("abierta"))).unwrap_or(false) { ui.data_mut(|d| d.insert_temp(looked.with("abierta"), true)); r.request_focus() }
+        let first = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         let f = filter.to_lowercase();
         let mut list = |ui: &mut Ui, title: &str, names: &mut dyn Iterator<Item = &str>| {
             let names: Vec<&str> = names.filter(|n| f.is_empty() || n.to_lowercase().contains(&f)).collect();
@@ -568,15 +576,23 @@ fn text_style(ui: &mut Ui, s: &mut TextStyle, filter: &mut String) -> bool {
             widgets::muted(ui, title);
             for n in names {
                 let mut t = egui::RichText::new(n);
-                // Las manuscritas se muestran con su propia letra.
-                if docfonts::SCRIPTS.contains(&n) { t = t.font(egui::FontId::new(18.0, egui::FontFamily::Name(n.into()))) }
-                if ui.selectable_label(n == fam, t).clicked() { pick = Some(n.to_string()) }
+                // Las que trae Pdfcito se muestran con su propia letra.
+                let ours = docfonts::FAMILIES.contains(&n);
+                if ours { t = t.font(egui::FontId::new(if docfonts::SCRIPTS.contains(&n) { 18.0 } else { 14.5 }, fonts.family(ui.ctx(), n))) }
+                let r = ui.selectable_label(n == fam, t);
+                if r.clicked() || (first && pick.is_none()) { pick = Some(n.to_string()); ui.close() }
+                if r.hovered() {
+                    // Leer una de la computadora lleva un instante: sólo si el puntero se queda.
+                    let since = ui.data_mut(|d| { let v = d.get_temp_mut_or(looked, (String::new(), now)); if v.0 != n { *v = (n.to_string(), now) } v.1 });
+                    if ours || now - since > 0.12 { over = Some(docfonts::join(n, bold, italic)) } else { ui.ctx().request_repaint() }
+                }
             }
         };
         list(ui, "Incluidas", &mut docfonts::FAMILIES.iter().copied());
         list(ui, "De tu computadora", &mut docfonts::SYSTEM_FAMILIES.iter().map(|s| s.as_str()));
     });
-    if let Some(n) = pick { s.font = docfonts::join(&n, bold, italic); ch = true }
+    if !egui::Popup::is_any_open(&ctx) && ctx.data(|d| d.get_temp(looked.with("abierta"))).unwrap_or(false) { ctx.data_mut(|d| d.insert_temp(looked.with("abierta"), false)); filter.clear() }
+    if let Some(n) = pick { s.font = docfonts::join(&n, bold, italic); ch = true; over = None }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         let mut c = false;
@@ -595,5 +611,5 @@ fn text_style(ui: &mut Ui, s: &mut TextStyle, filter: &mut String) -> bool {
     let mut on = s.bg.is_some();
     if widgets::toggle(ui, &mut on, "Fondo detrás del texto").changed() { s.bg = on.then_some([255, 255, 255]); ch = true }
     if let Some(c) = &mut s.bg { ch |= widgets::colors(ui, "fondo-letra", c) }
-    ch
+    (ch, over)
 }
