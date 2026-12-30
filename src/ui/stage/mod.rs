@@ -287,6 +287,8 @@ impl Show {
         self.end = Some(e);
     }
     pub fn over(&self) -> bool { self.end.is_some() }
+    /// Terminó su número y se está cerrando.
+    pub fn closing(&self) -> bool { self.shut.is_some() }
     /// Está ocupando toda la pantalla.
     pub fn covers(&self) -> bool { self.shut.is_none() && self.visible(false) }
     /// Lo que entrega cuando sale bien.

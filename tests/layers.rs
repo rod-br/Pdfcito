@@ -167,6 +167,27 @@ fn text_moves_out_of_a_tight_clip() {
     assert!((a.0 - b.0).abs() < 1.0 && (a.1 - b.1).abs() < 1.0, "{a:?} {b:?}");
 }
 
+/// La caja de una curva es lo que se ve, no hasta donde llegan sus manijas.
+#[test]
+fn curves_have_tight_boxes() {
+    let k = 55.2285;
+    let round = format!("200 100 m 200 {a} {b} 200 100 200 c {c} 200 0 {a} 0 100 c 0 {d} {c} 0 100 0 c {b} 0 200 {d} 200 100 c f", a = 100.0 + k, b = 100.0 + k, c = 100.0 - k, d = 100.0 - k);
+    // Las otras dos formas de escribir una curva, y todo girado 45 grados.
+    let others = "1 0 0 1 300 300 cm 0 0 m 0 100 100 100 v f 0 0 m 100 0 100 100 y f";
+    let mut d = Document::with_version("1.7");
+    let body = d.add_object(Stream::new(Dictionary::new(), format!("q {round} Q q 0.7071 0.7071 -0.7071 0.7071 200 250 cm {round} Q q {others} Q").into_bytes()));
+    let pages = d.new_object_id();
+    let page = d.add_object(dictionary! { "Type" => "Page", "Parent" => pages, "Contents" => body, "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()] });
+    d.set_object(pages, dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 });
+    let root = d.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    d.trailer.set("Root", root);
+    let mut out = vec![];
+    d.save_to(&mut out).unwrap();
+    let pc = objects(&reopen(out), 0);
+    let size: Vec<_> = pc.objects.iter().map(|o| (o.rect[2].round(), o.rect[3].round())).collect();
+    assert_eq!(size, [(200.0, 200.0), (200.0, 200.0), (100.0, 100.0), (100.0, 100.0)], "un círculo mide lo mismo girado");
+}
+
 /// Un texto cambiado por otro más largo ocupa más lugar y se ve entero, aunque el original estuviera en un recorte justo.
 #[test]
 fn longer_text_grows_out_of_its_clip() {

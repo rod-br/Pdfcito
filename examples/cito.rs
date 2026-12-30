@@ -1,4 +1,4 @@
-//! Todo lo que sabe hacer Cito, a la vez. `ACTO=Ball,Mate` muestra cuadros sueltos de esas rutinas, en orden.
+//! Todo lo que sabe hacer Cito, a la vez. `ACTO=Ball,Mate` muestra cuadros sueltos de esas rutinas, en orden; con `COLS=4`, las mismas en vivo.
 use eframe::egui::{self, Color32, Rect, pos2, vec2};
 use pdfcito::ui::{cat::DIP, cito::acts::*, fx, theme};
 
@@ -10,8 +10,11 @@ const ALL: [Act; 38] = [
 const REST: [Act; 9] = [Act::Cover, Act::Nod, Act::Nope, Act::Light(true), Act::Light(false), Act::Lens, Act::Purr, Act::Poke, Act::Held];
 
 fn main() -> eframe::Result {
-    let o = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]), ..Default::default() };
+    let num = |k: &str| std::env::var(k).ok().and_then(|n| n.parse::<f32>().ok());
+    let full = vec2(num("ANCHO").unwrap_or(1280.0), num("ALTO").unwrap_or(820.0));
+    let o = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size(full), ..Default::default() };
     let ask = std::env::var("ACTO").ok();
+    let live = num("COLS").map(|n| n as usize);
     let mut fonts = false;
     let mut loops = vec![(0.0f64, 0u32); 64];
     eframe::run_ui_native("Cito", o, move |ui, _| {
@@ -32,12 +35,13 @@ fn main() -> eframe::Result {
             p.text(r.left_top() + vec2(6.0, 3.0), egui::Align2::LEFT_TOP, tag, theme::strong(11.0), pal.muted);
             play.done
         };
-        if let Some(list) = &ask {
+        // Los nombres de las que llevan coma adentro se separan con punto y coma.
+        let acts: Option<Vec<Act>> = ask.as_ref().map(|l| l.split(if l.contains(';') { ';' } else { ',' }).map(|n| *all.iter().find(|a| format!("{a:?}").replace(' ', "").eq_ignore_ascii_case(n)).unwrap_or_else(|| panic!("no conozco {n}: {all:?}"))).collect());
+        if let (Some(acts), None) = (&acts, live) {
             // Una fila por rutina: diez momentos repartidos desde que empieza hasta que termina.
-            let acts: Vec<Act> = list.split(',').map(|n| *all.iter().find(|a| format!("{a:?}").replace(' ', "").eq_ignore_ascii_case(n)).unwrap_or_else(|| panic!("no conozco {n}: {all:?}"))).collect();
-            let (cols, rows) = (std::env::var("N").ok().and_then(|n| n.parse().ok()).unwrap_or(10usize), acts.len());
-            let size = vec2(1280.0 / cols as f32, 820.0 / rows as f32);
-            for (j, a) in acts.into_iter().enumerate() {
+            let (cols, rows) = (num("N").unwrap_or(10.0) as usize, acts.len());
+            let size = full / vec2(cols as f32, rows as f32);
+            for (j, a) in acts.iter().copied().enumerate() {
                 let mut end = 0.0;
                 while end < 12.0 { let mut q = Play::new(end, end, 7, Some(vec2(-60.0, 200.0)), pal.ink, DIP); q.run(a); if q.done { break } end += 0.05 }
                 let (from, to) = std::env::var("ENTRE").ok().and_then(|e| e.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((0.0, end));
@@ -49,12 +53,13 @@ fn main() -> eframe::Result {
             }
             return;
         }
-        let (cols, rows) = (9, 5);
-        let size = vec2(1280.0 / cols as f32, 820.0 / rows as f32);
-        for (i, a) in all.into_iter().enumerate() {
+        let list = acts.unwrap_or(all);
+        let cols = live.unwrap_or(8);
+        let size = full / vec2(cols as f32, list.len().div_ceil(cols) as f32);
+        for (i, a) in list.into_iter().enumerate() {
             let r = Rect::from_min_size(pos2((i % cols) as f32 * size.x, (i / cols) as f32 * size.y), size).shrink(3.0);
             let l = &mut loops[i];
-            if tile(r, i, size.y * 0.58, a, (now - l.0) as f32, now as f32, l.1 ^ i as u32, "") { *l = (now, l.1.wrapping_add(77)) }
+            if tile(r, i, (size.y * 0.62).min(size.x * 0.72), a, (now - l.0) as f32, now as f32, l.1 ^ i as u32, "") { *l = (now, l.1.wrapping_add(77)) }
         }
         ui.ctx().request_repaint();
     })

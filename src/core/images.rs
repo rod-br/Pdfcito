@@ -26,7 +26,7 @@ impl Format {
         match self {
             Format::Jpg => "Fotos livianas. Sin transparencia.",
             Format::Png => "Sin pérdida y con transparencia.",
-            Format::Webp => "Sin pérdida, más chico que PNG.",
+            Format::Webp => "Más liviano que JPG y con transparencia.",
             Format::Heic => "El formato de las fotos del iPhone.",
             Format::Avif => "El más liviano. Tarda un poco más.",
             Format::Gif => "Hasta 256 colores.",
@@ -40,7 +40,7 @@ impl Format {
         }
     }
     pub fn has_quality(self) -> bool {
-        matches!(self, Format::Jpg | Format::Heic | Format::Avif | Format::Pdf)
+        matches!(self, Format::Jpg | Format::Webp | Format::Heic | Format::Avif | Format::Pdf)
     }
 }
 
@@ -158,7 +158,7 @@ pub fn encode(img: &DynamicImage, f: Format, quality: u8) -> Res<Vec<u8>> {
     match f {
         Format::Jpg => return jpeg(img, quality),
         Format::Png => write(&eight, ImageFormat::Png)?,
-        Format::Webp => write(&eight, ImageFormat::WebP)?,
+        Format::Webp => return super::webp::encode(&eight, quality),
         Format::Gif => write(&DynamicImage::from(eight.to_rgba8()), ImageFormat::Gif)?,
         Format::Bmp => write(&eight, ImageFormat::Bmp)?,
         Format::Tiff => write(&eight, ImageFormat::Tiff)?,

@@ -190,7 +190,7 @@ impl Convert {
 
     /// Pide la vista previa y el peso estimado, de a uno por vez.
     fn refresh(&mut self, ctx: &egui::Context, jobs: &super::jobs::Jobs) {
-        let (format, q) = (self.format, self.quality as u8);
+        let (format, q) = (self.format, self.quality.round() as u8);
         let (last, est) = (self.wanted.clone(), self.estimate.clone());
         if self.working { return }
         let cropping = self.cropping;
@@ -625,7 +625,10 @@ fn shape_ui(c: &mut Convert, ui: &mut Ui) {
     widgets::title(ui, "Convertir a");
     formats(ui, &mut c.format);
     widgets::muted(ui, c.format.hint());
-    if c.format.has_quality() { widgets::slider(ui, "Calidad", &mut c.quality, 10.0..=100.0, 85.0, |v| format!("{v:.0}")); }
+    if c.format.has_quality() {
+        let exact = c.format == Format::Webp;
+        widgets::slider(ui, "Calidad", &mut c.quality, 10.0..=100.0, 85.0, |v| if exact && v > 99.5 { "Sin pérdida".into() } else { format!("{v:.0}") });
+    }
     let Convert { items, at, cropping, .. } = c;
     let Some(it) = items.iter_mut().find(|i| i.id == *at) else { return };
     let (w, h) = it.size;
@@ -711,7 +714,7 @@ fn formats(ui: &mut Ui, f: &mut Format) {
 }
 
 fn run(app: &mut App) {
-    let (format, q, out) = (app.conv.format, app.conv.quality as u8, app.conv.out.clone());
+    let (format, q, out) = (app.conv.format, app.conv.quality.round() as u8, app.conv.out.clone());
     let mut work = vec![];
     for it in app.conv.items.iter_mut() {
         if let Some(f) = &it.full {
@@ -766,7 +769,7 @@ fn next(jobs: &super::jobs::Jobs, work: Work, format: Format, q: u8, out: Option
 }
 
 fn to_pdf(app: &mut App, _: &egui::Context) {
-    let q = app.conv.quality as u8;
+    let q = app.conv.quality.round() as u8;
     let list: Vec<_> = app.conv.items.iter().filter_map(|i| Some((i.name.clone(), i.full.clone()?, i.tweaks.clone()))).collect();
     let art = app.conv.items.iter().filter(|i| i.full.is_some()).map(|i| i.tex.clone()).take(9).collect();
     app.play(Show::new(Kind::Eat, "Armando el PDF…", "PDF", list.len()).photos(art, vec![]));

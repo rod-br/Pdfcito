@@ -567,6 +567,7 @@ impl PageContent {
             let mut point = |x: f64, y: f64| {
                 path.get_or_insert_with(|| (i, vec![])).1.push(gs.ctm.then(base).at(x, y));
             };
+            let curve = |p: [(f64, f64); 4]| bend(p.map(|p| gs.ctm.then(base).at(p.0, p.1)));
             let layer = marks.iter().rev().flatten().next().copied();
             match o.operator.as_str() {
                 "q" => {
@@ -613,8 +614,16 @@ impl PageContent {
                     gs.stroke_ops.push(o.clone());
                 }
                 "m" | "l" => { point(n(0), n(1)); cur = (n(0), n(1)) }
-                "c" => { point(n(0), n(1)); point(n(2), n(3)); point(n(4), n(5)); cur = (n(4), n(5)) }
-                "v" | "y" => { point(n(0), n(1)); point(n(2), n(3)); cur = (n(2), n(3)) }
+                "c" | "v" | "y" => {
+                    let (a, b) = ((n(0), n(1)), (n(2), n(3)));
+                    let (p, q, end) = match o.operator.as_str() {
+                        "c" => (a, b, (n(4), n(5))),
+                        "v" => (cur, a, b),
+                        _ => (a, b, b),
+                    };
+                    path.get_or_insert_with(|| (i, vec![])).1.extend(curve([cur, p, q, end]));
+                    cur = end;
+                }
                 "re" => {
                     let (x, y, w, h) = (n(0), n(1), n(2), n(3));
                     point(x, y); point(x + w, y); point(x + w, y + h); point(x, y + h);
@@ -1162,6 +1171,21 @@ fn made(kind: ObjKind, full: [f32; 4], color: Rgb, ops: Vec<usize>, gs: &Gs, lay
 fn common(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     let (x, y) = (a[0].max(b[0]), a[1].max(b[1]));
     [x, y, (a[0] + a[2]).min(b[0] + b[2]) - x, (a[1] + a[3]).min(b[1] + b[3]) - y]
+}
+/// Los puntos que marcan hasta dónde llega una curva. Las manijas quedan afuera: la curva no las toca.
+fn bend(p: [(f64, f64); 4]) -> impl Iterator<Item = (f64, f64)> {
+    let turns = |v: [f64; 4]| {
+        let (a, b, c) = (v[3] - 3.0 * v[2] + 3.0 * v[1] - v[0], 2.0 * (v[2] - 2.0 * v[1] + v[0]), v[1] - v[0]);
+        if a.abs() < 1e-9 { return [-c / b, -1.0] }
+        let d = (b * b - 4.0 * a * c).sqrt();
+        [(d - b) / (2.0 * a), (-d - b) / (2.0 * a)]
+    };
+    let ts = [turns(p.map(|p| p.0)), turns(p.map(|p| p.1))].concat();
+    ts.into_iter().filter(|t| *t > 0.0 && *t < 1.0).chain([0.0, 1.0]).map(move |t| {
+        let u = 1.0 - t;
+        let k = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+        (0..4).fold((0.0, 0.0), |s, i| (s.0 + k[i] * p[i].0, s.1 + k[i] * p[i].1))
+    })
 }
 fn bounds(pts: &[(f64, f64)], pad: f64) -> [f32; 4] {
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);

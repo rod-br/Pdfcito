@@ -3831,6 +3831,7 @@ dependencies = [
  "hayro-svg",
  "heic-rs",
  "image",
+ "image-webp",
  "jxl-oxide",
  "lopdf",
  "p12-keystore",

@@ -1,5 +1,5 @@
 //! Las escenas cuadro por cuadro, para retocarlas sin exportar nada. `ESCENA=Eat,Press` elige cuáles, `ENTRE=0-4` el tramo
-//! y `FIN=2` cuándo terminó el trabajo. Con un PDF como argumento usa sus hojas.
+//! y `FIN=2` cuándo terminó el trabajo. Con `VIVO=1` corren todas a la vez. Con un PDF como argumento usa sus hojas.
 use eframe::egui::{self, Rect, pos2, vec2};
 use pdfcito::core::{model::Source, render};
 use pdfcito::ui::{jobs, stage::{self, End, Kind, Show}, theme};
@@ -10,7 +10,7 @@ fn main() -> eframe::Result {
     let env = |k: &str| std::env::var(k).ok();
     let src = std::env::args().nth(1).map(|f| Source::new("", std::fs::read(f).unwrap()));
     let pics: Vec<_> = src.iter().flat_map(|s| (0..s.view().unwrap().pages().len()).map(|i| jobs::color_image(&render::pdf_page(s, i, 0.5).unwrap())).collect::<Vec<_>>()).collect();
-    let (mut fonts, mut art, mut start) = (false, vec![], None);
+    let (mut fonts, mut art, mut start, mut lens) = (false, vec![], None, vec![]);
     eframe::run_ui_native("Escenas", o, move |ui, _| {
         if !fonts { theme::Fonts::install(ui.ctx()); fonts = true; ui.ctx().request_repaint(); return }
         theme::apply(ui.ctx(), env("OSCURO").is_some(), false, false);
@@ -36,14 +36,33 @@ fn main() -> eframe::Result {
             if matches!(n, "Convert" | "Album") { s = s.photos(art.clone(), if n == "Album" { vec![] } else { vec!["HEIC".into(), "TIFF".into(), "BMP".into(), "WEBP".into()] }) }
             s
         };
-        let how = |n: &str| match n { "Bad" => End::Bad("El disco está lleno: no pude escribir el archivo".into()), "Deal" | "Album" | "Open" => End::Quiet, _ => End::Good { text: "PDF listo · 310 KB".into(), file: Some("/tmp/Propuesta Huerta El Ceibo.pdf".into()) } };
+        let how = |n: &str| {
+            let (text, ext) = match n {
+                "Bad" => return End::Bad("El disco está lleno: no pude escribir el archivo".into()),
+                "Deal" | "Album" | "Open" => return End::Quiet,
+                "Shoot" | "Convert" => (format!("{total} imágenes listas"), "png"),
+                "Trace" => ("SVG listo".into(), "svg"),
+                "Slurp" => ("Texto listo".into(), "txt"),
+                _ => ("PDF listo · 310 KB".into(), "pdf"),
+            };
+            End::Good { text, file: Some(format!("/tmp/Cuaderno de viaje.{ext}").into()) }
+        };
         if env("VIVO").is_some() {
-            // Una sola, en vivo y a tamaño real.
+            // En vivo: una sola ocupa la ventana y varias se la reparten.
             let now = ui.input(|i| i.time);
-            let t0 = *start.get_or_insert(now);
-            let mut s = make(&list[0]);
-            stage::seek(&mut s, (((now - t0) as f32) * 1.1) % num("DURA", 5.0), end, || how(&list[0]), 310_000);
-            s.paint(&p, ui.max_rect(), now as f32, true, true);
+            // Cada una vuelve a empezar cuando termina, salvo que se pida otra duración.
+            if lens.is_empty() {
+                lens = list.iter().map(|n| (1..90).map(|k| end + k as f32 * 0.1).find(|t| { let mut s = make(n); stage::seek(&mut s, *t, end, || how(n), 310_000); s.closing() }).map_or(9.0, |t| t + 0.35)).collect();
+            }
+            let t = (now - *start.get_or_insert(now)) as f32 * 1.1;
+            let cols = (num("COLS", 4.0) as usize).min(list.len());
+            let size = ui.max_rect().size() / vec2(cols as f32, list.len().div_ceil(cols) as f32);
+            for (i, n) in list.iter().enumerate() {
+                let r = Rect::from_min_size(ui.max_rect().min + vec2((i % cols) as f32, (i / cols) as f32) * size, size);
+                let mut s = make(n);
+                stage::seek(&mut s, t % num("DURA", lens[i]), end, || how(n), 310_000);
+                s.paint(&p.with_clip_rect(r), r, now as f32, true, true);
+            }
             ui.ctx().request_repaint();
             return;
         }
