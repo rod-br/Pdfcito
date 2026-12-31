@@ -4,6 +4,7 @@ mod find;
 mod layers;
 mod past;
 mod props;
+mod read;
 
 use super::canvas::{Canvas, Mode, Sel, Tool, Typing};
 use super::cito::{self, Act, Place, Seat};
@@ -306,6 +307,8 @@ impl Editor {
         if taken || ctx.egui_wants_keyboard_input() || self.canvas.typing.is_some() { return }
         let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         let (cmd, shift, none) = (Modifiers::COMMAND, Modifiers::SHIFT, Modifiers::NONE);
+        if hit(cmd, Key::R) { let on = self.canvas.mode != Mode::Read; self.read(on) }
+        if self.canvas.mode == Mode::Read { return self.read_keys(ctx) }
         if hit(cmd | shift, Key::Z) || hit(cmd, Key::Y) { self.redo() }
         if hit(cmd, Key::Z) { self.undo() }
         if hit(none, Key::Escape) {
@@ -412,6 +415,8 @@ impl Editor {
         let ed = &mut held;
         ed.canvas.receive(&ctx, &ed.render);
         if app.dialog.is_none() { ed.keys(&ctx) }
+        ed.canvas.paper = app.set.paper;
+        let reading = ed.canvas.mode == Mode::Read;
         let mine = [dropper_id(), Id::unique(("color", "rapido"))];
         if let Some((_, c)) = Dropper::with(&ctx, |d| d.got.take_if(|g| mine.contains(&g.0))) { ed.paint(c) }
         if !ed.canvas.sel.is_empty() || ed.canvas.mode == Mode::Organize { ed.special = None }
@@ -436,16 +441,20 @@ impl Editor {
         if ed.canvas.veil.is_none() { app.flight = None }
         if let Some(r) = ed.canvas.resp.clone() { r.context_menu(|ui| ed.menu(ui)); }
         let tried = (ed.canvas.trial.take().is_some(), ed.canvas.extra.take().is_some(), ed.canvas.point.take());
-        if ed.canvas.mode == Mode::Edit {
-            ed.quick(ui, &l);
-            ed.dock(app, ui, &l);
-        } else {
-            ed.organize_bar(app, ui, &l);
+        match ed.canvas.mode {
+            Mode::Edit => {
+                ed.quick(ui, &l);
+                ed.dock(app, ui, &l);
+            }
+            Mode::Organize => ed.organize_bar(app, ui, &l),
+            Mode::Read => {}
         }
         ed.nav(app.set.buddy, ui, &l);
         ed.find_bar(app, ui, &l);
-        ed.panels(app, ui, &l);
-        ed.top_bar(app, ui, &l);
+        if ed.canvas.mode != Mode::Read { ed.panels(app, ui, &l) }
+        if reading { ed.read_bar(app, ui, &l) } else { ed.top_bar(app, ui, &l) }
+        // El cambio de modo se ve en el cuadro siguiente.
+        if reading != (ed.canvas.mode == Mode::Read) { ctx.request_repaint() }
         ed.way_back(ui, &l);
         // Lo que se está mirando desde un panel se ve en la hoja recién en el próximo cuadro.
         if tried != (ed.canvas.trial.is_some(), ed.canvas.extra.is_some(), ed.canvas.point) { ctx.request_repaint() }
@@ -514,6 +523,8 @@ impl Editor {
         let open = spring(ctx, Id::unique("cajon"), self.open as u8 as f32, 17.0, 0.12).max(0.0);
         let edit = self.canvas.mode == Mode::Edit;
         let mut l = Lay { room, top, desk: body, view: body, side: Rect::NOTHING, strip: Rect::NOTHING, open, show, dock: Rect::NOTHING, cell: 38.0 };
+        // Leyendo, toda la mesa es para la hoja.
+        if self.canvas.mode == Mode::Read { return l }
         const KNOBS: f32 = 11.0;
         const EXTRA: f32 = 10.0 * 2.0 + 2.0 * 11.0 + 14.0;
         if room == Room::Small {
@@ -566,6 +577,7 @@ impl Editor {
                 let b = widgets::icon(ui, ic::DOTS_THREE_VERTICAL, "Más", false);
                 egui::Popup::menu(&b).show(|ui| {
                     widgets::menu_look(ui, 210.0);
+                    if widgets::item(ui, ic::BOOK_OPEN, "Modo lectura", "Ctrl+R", true) { self.read(true) }
                     if widgets::item(ui, ic::MAGNIFYING_GLASS, "Buscar y reemplazar", "Ctrl+F", true) { self.seek() }
                     if widgets::item(ui, ic::SIGNATURE, "Firmar", "", true) { app.dialog = Some(Dialog::Sign(Default::default())) }
                     if widgets::item(ui, ic::FLOPPY_DISK, "Guardar proyecto", "Ctrl+S", true) { self.ask(|app, _| app.save_project(false)) }
@@ -585,11 +597,11 @@ impl Editor {
             }
             ui.min_rect().left()
         });
-        let seg = Rect::from_center_size(pos2(if roomy { r.center().x } else { right - 118.0 }, r.center().y), vec2(200.0, 34.0));
+        let seg = Rect::from_center_size(pos2(if roomy { r.center().x } else { right - 153.0 }, r.center().y), vec2(270.0, 34.0));
         if !tight {
             ui.float(egui::UiBuilder::new().max_rect(seg), |ui| {
                 let mut m = self.canvas.mode;
-                if widgets::segmented(ui, "modo", &mut m, &[(Mode::Edit, "Editar"), (Mode::Organize, "Organizar")]) { self.canvas.set_mode(m, &self.doc) }
+                if widgets::segmented(ui, "modo", &mut m, &[(Mode::Read, "Leer"), (Mode::Edit, "Editar"), (Mode::Organize, "Organizar")]) { self.canvas.set_mode(m, &self.doc) }
             });
         }
         let end = if tight { right } else { seg.left() };
@@ -809,6 +821,13 @@ impl Editor {
         widgets::menu_look(ui, 266.0);
         let ctx = ui.ctx().clone();
         let line = |ui: &mut Ui| { let r = ui.allocate_space(vec2(ui.available_width(), 9.0)).1; ui.painter().hline(r.x_range().shrink(6.0), r.center().y, Stroke::new(1.0, pal().line)); };
+        if self.canvas.mode == Mode::Read {
+            if widgets::item(ui, ic::PENCIL_SIMPLE, "Editar", "Ctrl+R", true) { self.read(false) }
+            if widgets::item(ui, ic::MAGNIFYING_GLASS, "Buscar", "Ctrl+F", true) { self.seek() }
+            line(ui);
+            if widgets::item(ui, ic::CORNERS_OUT, if self.zen { "Mostrar las barras" } else { "Ver sólo la hoja" }, "F", true) { self.zen = !self.zen }
+            return;
+        }
         if self.canvas.mode == Mode::Organize {
             let (n, all) = (self.target_pages().len(), self.doc.pages.len());
             if widgets::item(ui, ic::ARROW_COUNTER_CLOCKWISE, "Girar a la izquierda", "", true) { self.turn_pages(-1) }
@@ -887,14 +906,15 @@ impl Editor {
         let n = self.doc.pages.len();
         let y = l.view.bottom() - if l.room == Room::Small { 24.0 } else { 30.0 } + (1.0 - l.show) * 70.0;
         if l.show < 0.02 { return }
-        let edit = self.canvas.mode == Mode::Edit;
-        let (wide, rest) = if edit { ((38.0 + n.to_string().len() as f32 * 16.0).max(66.0), 210.0) } else { (82.0, 148.0) };
+        let edit = self.canvas.mode != Mode::Organize;
+        let read = self.canvas.mode == Mode::Read;
+        let (wide, rest) = if edit { ((38.0 + n.to_string().len() as f32 * 16.0).max(66.0), if read { 244.0 } else { 210.0 }) } else { (82.0, 148.0) };
         // En una ventana angosta se corre un poco: a la derecha está sentado Cito, y con un panel abierto queda poco lugar.
         let half = (wide + rest) / 2.0;
         let small = l.room == Room::Small;
         let left = if !small && l.dock.bottom() > y - 24.0 { l.dock.right() } else { l.desk.left() };
         let x = l.view.center().x.min(l.desk.right() - if buddy && small { 84.0 } else { 12.0 } - half).max(left + 8.0 + half);
-        let b = Rect::from_center_size(pos2(x, y), vec2(290.0, 38.0));
+        let b = Rect::from_center_size(pos2(x, y), vec2(if read { 330.0 } else { 290.0 }, 38.0));
         self.shelf = pill(ui, "nav", b, 0.0, |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             let i = self.canvas.current;
@@ -912,6 +932,11 @@ impl Editor {
             widgets::rolling(ui, Id::unique("nav-z"), r.center(), &format!("{:.0} %", self.canvas.zoom_to * 100.0), theme::strong(13.5), mix(p.ink, p.blue, z.hovered() as u8 as f32));
             if z.on_hover_text("Ajustar a la ventana (Ctrl+0)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.canvas.fit() }
             if widgets::icon_sized(ui, ic::PLUS, "Acercar", false, 28.0).clicked() { self.canvas.zoom_by(1.25, None) }
+            if let Some(page) = self.doc.pages.get(self.canvas.current).filter(|_| read) {
+                let whole = self.canvas.is_whole(page);
+                let (g, tip) = if whole { (ic::ARROWS_OUT_LINE_HORIZONTAL, "Ajustar al ancho (W)") } else { (ic::FRAME_CORNERS, "Ver la hoja entera (W)") };
+                if widgets::icon_sized(ui, g, tip, false, 28.0).clicked() { self.fill(!whole) }
+            }
         });
     }
 

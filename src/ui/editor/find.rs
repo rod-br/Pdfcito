@@ -63,6 +63,8 @@ const GAP: f32 = 10.0;
 const SLICE: Duration = Duration::from_millis(6);
 
 impl Finder {
+    /// Leyendo no se reemplaza nada.
+    pub fn only_find(&mut self) { self.swap = false }
     /// Cuánto tapa de la mesa, desde arriba.
     pub fn cover(&self) -> f32 {
         if self.open { GAP + ROW + if self.swap { MORE } else { 0.0 } + if self.bare { NOTE } else { 0.0 } } else { 0.0 }
@@ -318,7 +320,7 @@ impl Editor {
             let end = ui.float(egui::UiBuilder::new().max_rect(row).id_salt("botones").layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
                 if widgets::icon_sized(ui, ic::X, "Cerrar (Escape)", false, 30.0).clicked() { self.found() }
-                if widgets::icon_sized(ui, ic::SWAP, "Reemplazar", self.finder.swap, 30.0).clicked() {
+                if self.canvas.mode != Mode::Read && widgets::icon_sized(ui, ic::SWAP, "Reemplazar", self.finder.swap, 30.0).clicked() {
                     self.finder.swap = !self.finder.swap;
                     self.finder.focus = Some(if self.finder.swap && self.finder.count > 0 { Field::With } else { Field::Text });
                 }

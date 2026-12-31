@@ -72,7 +72,7 @@ impl Canvas {
         paint.rect_filled(bar, w / 2.0, c.ink.gamma_multiply(a * lerp(lerp(0.28, 0.5, lit), 0.65, wide.min(1.0))));
         if let Some((y, _)) = all.iter().find(|t| t.1) { tick(at(*y), 17.0, marks::EDGE) }
         if tag > 0.02 {
-            let page = if self.mode == Mode::Edit { self.current } else {
+            let page = if self.mode != Mode::Organize { self.current } else {
                 // La primera de la fila que queda al medio.
                 self.targets(doc, None).iter().enumerate().min_by(|(i, a), (j, b)| (a.0.y - self.to.y).abs().total_cmp(&(b.0.y - self.to.y).abs()).then(i.cmp(j))).map_or(0, |t| t.0)
             };

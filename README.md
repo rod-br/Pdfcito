@@ -41,6 +41,12 @@ Rust puro · interfaz propia con egui · Linux y Windows · sin internet, sin cu
 
 ![Abrís, exportás y Cito se come el PDF](docs/portada.gif)
 
+## Para leer
+
+Un archivo suelto se abre para leerlo: la hoja grande, sin paneles ni herramientas, y nada se puede mover sin querer. **Editar**, arriba a la derecha, pasa al modo de edición en la misma hoja, y **Leer** vuelve.
+
+El papel puede ser blanco, sepia o suave. Se ve al ancho o entero, y con doble clic te acercás a donde quieras. Si preferís abrir siempre para editar, está en Ajustes.
+
 ## Capas, como en un editor de fotos
 
 Cada texto, imagen o trazo del PDF es un objeto que se puede tocar, y lo que agregás va en capas propias.
@@ -180,6 +186,8 @@ cargo run --release
 | <kbd>R</kbd> <kbd>O</kbd> <kbd>L</kbd> <kbd>A</kbd> | Rectángulo, elipse, línea, flecha |
 | <kbd>I</kbd> <kbd>X</kbd> <kbd>K</kbd> | Cuentagotas, censurar, recortar |
 | <kbd>F</kbd> | Ver sólo la hoja |
+| <kbd>Ctrl</kbd> <kbd>R</kbd> | Pasar de leer a editar y volver |
+| Al leer: <kbd>Espacio</kbd> · <kbd>←</kbd> <kbd>→</kbd> · <kbd>W</kbd> · <kbd>E</kbd> | Avanzar, cambiar de hoja, ancho o entera, editar |
 | <kbd>Ctrl</kbd> rueda · <kbd>Ctrl</kbd> <kbd>0</kbd> | Zoom, ajustar a la ventana |
 | <kbd>Espacio</kbd> arrastrando | Mover la vista |
 | <kbd>Inicio</kbd> · <kbd>Fin</kbd> · <kbd>Re Pág</kbd> · <kbd>Av Pág</kbd> | Primera hoja, última, anterior, siguiente |

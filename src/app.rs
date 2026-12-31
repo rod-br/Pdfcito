@@ -325,6 +325,8 @@ impl App {
         if files.is_empty() { return }
         let intent = match intent {
             Intent::Auto if self.screen == Screen::Images => Intent::Convert,
+            // Leyendo, lo que llega se abre para leerlo, no se mete adentro de lo que se está viendo.
+            Intent::Auto if self.screen == Screen::Editor && self.ed.as_ref().is_some_and(|e| e.canvas.mode == Mode::Read) => Intent::Pdf,
             Intent::Auto if self.screen == Screen::Editor && self.ed.is_some() => Intent::Insert(self.ed.as_ref().unwrap().doc.pages.len()),
             Intent::Auto if files.iter().all(|f| import::is_image(f)) => {
                 self.dialog = Some(Dialog::Choice(files));
@@ -375,7 +377,10 @@ impl App {
         if new {
             self.close_editor();
             let files: Vec<PathBuf> = ready.iter().map(|r| r.0.clone()).collect();
-            self.ed = Some(Editor::new(ctx, Doc::new(file_stem(&files[0])), Some(crate::ui::editor::opened_id(&files))));
+            let mut ed = Editor::new(ctx, Doc::new(file_stem(&files[0])), Some(crate::ui::editor::opened_id(&files)));
+            // Un solo archivo se abre para leerlo. Juntar varios o firmar es para trabajar.
+            if self.set.read_first && files.len() == 1 && intent != Intent::Sign { ed.canvas.mode = Mode::Read }
+            self.ed = Some(ed);
         }
         let ed = self.ed.as_mut().unwrap();
         let (mut count, mut errors) = (0, vec![]);
