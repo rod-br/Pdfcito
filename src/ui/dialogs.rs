@@ -806,7 +806,8 @@ fn settings_ui(app: &mut App, ui: &mut Ui) -> Do {
         let mut dark = app.set.dark;
         let b = widgets::toggle(ui, &mut dark, "Tema oscuro");
         if b.changed() { app.flip_theme(ui.ctx(), b.rect.left_center() + vec2(19.0, 0.0)) }
-        widgets::toggle(ui, &mut app.set.calm, "Menos movimiento").changed()
+        let calm = widgets::toggle(ui, &mut app.set.calm, "Menos movimiento").changed();
+        calm | widgets::toggle(ui, &mut app.set.read_first, "Abrir archivos para leer").changed()
     };
     let cito = |ui: &mut Ui, app: &mut App| {
         ui.set_width(half);

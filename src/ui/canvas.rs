@@ -30,6 +30,8 @@ pub use typing::Typing;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
+    /// Sólo mirar: nada se puede tocar.
+    Read,
     Edit,
     Organize,
 }
@@ -155,6 +157,10 @@ pub struct ToolStyle {
 
 pub struct Canvas {
     pub mode: Mode,
+    /// Al leer: la hoja entera o al ancho. Sin elegir, las acostadas van enteras.
+    pub whole: Option<bool>,
+    /// Tono del papel al leer.
+    pub paper: u8,
     pub tool: Tool,
     pub style: ToolStyle,
     pub stamp: Option<Element>,
@@ -236,6 +242,8 @@ impl Default for Canvas {
     fn default() -> Self {
         Self {
             mode: Mode::Edit,
+            whole: None,
+            paper: 0,
             tool: Tool::Select,
             style: ToolStyle { color: [220, 45, 32], width: 2.5, marker: [255, 214, 64], fill: None, eraser: 14.0, text: TextStyle::default() },
             stamp: None, on: 0, sel: vec![], enter: 0, picked: BTreeSet::new(), typing: None, crop: None, crop_all: false, cut: None, current: 0, contents: HashMap::new(),
@@ -308,7 +316,7 @@ impl Canvas {
         let Some((c, k)) = t.get(self.current) else { return };
         let h = doc.pages[self.current].shown_size().1 * k;
         let view = self.view.height() / self.zoom_to;
-        self.to = vec2(if self.mode == Mode::Edit { c.x } else { 0.0 }, if h > view - 40.0 { c.y - h / 2.0 + view / 2.0 - 24.0 / self.zoom_to } else { c.y });
+        self.to = vec2(if self.mode != Mode::Organize { c.x } else { 0.0 }, if h > view - 40.0 { c.y - h / 2.0 + view / 2.0 - 24.0 / self.zoom_to } else { c.y });
     }
     pub fn fit(&mut self) {
         (self.fit, self.auto) = (true, true);
@@ -319,6 +327,11 @@ impl Canvas {
         let Some(p) = doc.pages.get(self.current.min(doc.pages.len().saturating_sub(1))) else { return 1.0 };
         let (w, h) = p.shown_size();
         match self.mode {
+            // Al ancho, pero sin que las letras queden enormes.
+            Mode::Read => {
+                let wide = ((v.x - 40.0) / w).min(1.6);
+                if self.is_whole(p) { wide.min((v.y - 40.0) / h).clamp(0.1, 6.0) } else { wide.clamp(0.1, 6.0) }
+            }
             Mode::Edit => ((v.x - 40.0) / w).min(((v.y - 56.0) / h).max(1.5)).clamp(0.1, 6.0),
             // Con pocas hojas, miniaturas más grandes; en una ventana angosta entran siempre dos por fila.
             Mode::Organize => [1.7, 1.5, 1.3, 1.15].into_iter().find(|z| {
@@ -328,11 +341,16 @@ impl Canvas {
         }
     }
 
+    pub fn is_whole(&self, p: &Page) -> bool {
+        let (w, h) = p.shown_size();
+        self.whole.unwrap_or(w > h)
+    }
+
     /// Centro y escala que le tocan a cada página. Con `hold`, las que se arrastran dejan lugar en `at`.
     fn targets(&self, doc: &Doc, hold: Option<(&BTreeSet<u64>, usize)>) -> Vec<(Vec2, f32)> {
         let mut out = vec![(Vec2::ZERO, 1.0); doc.pages.len()];
         match self.mode {
-            Mode::Edit => {
+            Mode::Read | Mode::Edit => {
                 let mut y = 0.0;
                 for (i, p) in doc.pages.iter().enumerate() {
                     let h = p.shown_size().1;
@@ -402,7 +420,7 @@ impl Canvas {
         self.keep_valid(doc);
         // Si la hoja cambió de forma (se recortó, se giró o se deshizo), se vuelve a acomodar.
         let shape = doc.pages.get(self.current).map(|p| (p.id, p.shown_size()));
-        self.fit |= self.auto && self.mode == Mode::Edit && self.shape.zip(shape).is_some_and(|(a, b)| a.0 == b.0 && a.1 != b.1);
+        self.fit |= self.auto && self.mode != Mode::Organize && self.shape.zip(shape).is_some_and(|(a, b)| a.0 == b.0 && a.1 != b.1);
         self.shape = shape;
         if !doc.pages.is_empty() && (self.fit || was != view) {
             let top = self.to.y - was.height() / 2.0 / self.zoom_to;
@@ -489,7 +507,7 @@ impl Canvas {
             let (w, h) = doc.pages[*i].shown_size();
             Rect::from_center_size(tfs[*i].c, vec2(w, h) * tfs[*i].k + Vec2::splat(60.0)).intersects(rect)
         }).collect();
-        if self.mode == Mode::Edit && !doc.pages.is_empty() {
+        if self.mode != Mode::Organize && !doc.pages.is_empty() {
             let mid = view.top() + view.height() * 0.42;
             self.current = visible.iter().copied().min_by_key(|i| {
                 let half = doc.pages[*i].shown_size().1 * tfs[*i].k / 2.0;
@@ -515,6 +533,12 @@ impl Canvas {
             // Se pudo borrar una página en este mismo cuadro.
             let Some(p) = doc.pages.get(i) else { continue };
             self.paint_page(ui, p, tfs[i], i, total, fonts, moving, now);
+            if self.mode == Mode::Read && self.paper > 0 && !blend::broken() {
+                // El tono multiplica: el papel se tiñe y la tinta sigue negra.
+                let tint = if self.paper == 1 { Color32::from_rgb(250, 236, 206) } else { Color32::from_rgb(196, 196, 202) };
+                let quad = tfs[i].quad(tfs[i].page(), 0.0);
+                blend::group(ui.painter(), blend::around(&quad), 1.0, Blend::Multiply, |q| { q.add(Shape::convex_polygon(quad.to_vec(), tint, Stroke::NONE)); });
+            }
         }
         // Hecha un bollo, vuela por arriba de las demás.
         if self.catch.is_some() { for g in &self.ghosts { self.paint_ghost(ui, g, doc.pages.len(), now, fonts) } }
@@ -589,7 +613,7 @@ impl Canvas {
         let (lo, hi) = self.span(doc);
         self.to.y = self.to.y.clamp(lo, hi);
         let wide = doc.pages.iter().map(|p| p.shown_size().0).fold(0.0, f32::max) / 2.0;
-        let slack = if self.mode == Mode::Edit { (wide - self.view.width() / 2.0 / self.zoom_to + 60.0 / self.zoom_to).max(0.0) } else { 0.0 };
+        let slack = if self.mode != Mode::Organize { (wide - self.view.width() / 2.0 / self.zoom_to + 60.0 / self.zoom_to).max(0.0) } else { 0.0 };
         self.to.x = self.to.x.clamp(-slack, slack);
         // A una hoja lejana se llega desde cerca, sin sobrevolar todas las del medio.
         let (far, way) = (self.view.height() / self.zoom * 2.5, self.to.y - self.pos.y);
@@ -744,7 +768,7 @@ impl Canvas {
         let mut order = visible.to_vec();
         order.sort_by_key(|i| self.current.abs_diff(*i));
         // Las dos vecinas ya quedan listas para cuando se llegue a ellas.
-        if self.mode == Mode::Edit {
+        if self.mode != Mode::Organize {
             order.extend([self.current.wrapping_add(1), self.current.wrapping_sub(1)].into_iter().filter(|i| *i < doc.pages.len() && !visible.contains(i)));
         }
         let total = doc.pages.len();

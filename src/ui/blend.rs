@@ -289,6 +289,11 @@ pub fn group(painter: &Painter, bounds: Rect, opacity: f32, mode: Blend, add: im
     on_gpu(painter, r, move |m, gl, px, _| { unsafe { m.end(gl, px, mode as i32, all) } Ok(()) });
 }
 
+/// Si esta placa no pudo mezclar.
+pub fn broken() -> bool {
+    BROKEN.load(Ordering::Relaxed)
+}
+
 /// Lupa redonda sobre lo que hay en `at`. Devuelve el color de ese punto, medido en el cuadro anterior.
 pub fn loupe(painter: &Painter, at: Pos2, center: Pos2, radius: f32, zoom: f32) -> [u8; 3] {
     let to = Rect::from_center_size(center, Vec2::splat(radius * 2.0 + 2.0));

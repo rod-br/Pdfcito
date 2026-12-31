@@ -254,7 +254,12 @@ impl Canvas {
         let find = |q: Pos2, doc: &Doc| visible.iter().copied().rev().find(|i| over(&doc.pages[*i], &tfs[*i], q));
         let under = find(m, doc);
         let hovering = resp.hovered() || resp.dragged();
-        let pan = self.tool == Tool::Hand || (space && self.typing.is_none());
+        let read = self.mode == Mode::Read;
+        let pan = read || self.tool == Tool::Hand || (space && self.typing.is_none());
+        // Leyendo, con doble clic se acerca ahí y con otro se vuelve.
+        if read && resp.double_clicked() {
+            if self.auto { self.zoom_by(1.8, Some(m)) } else { self.fit() }
+        }
 
         if resp.drag_started_by(egui::PointerButton::Middle) || (resp.drag_started() && pan) { self.drag = Some(Drag::Pan) }
         if let Some(Drag::Pan) = self.drag {
@@ -270,7 +275,7 @@ impl Canvas {
             }
             return false;
         }
-        if pan && hovering { ctx.set_cursor_icon(CursorIcon::Grab) }
+        if pan && !read && hovering { ctx.set_cursor_icon(CursorIcon::Grab) }
         if pan { self.hover = None; return false }
         if self.mode == Mode::Organize { return self.organize(&ctx, resp, doc, tfs, under, m, mods) }
 

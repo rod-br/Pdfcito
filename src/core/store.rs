@@ -140,10 +140,14 @@ pub struct Settings {
     /// El tamaño de la ventana cuando no estaba maximizada, y si la última vez lo estaba.
     pub window: Option<[f32; 2]>,
     pub maximized: bool,
+    /// Un archivo suelto se abre para leer; editar es un botón aparte.
+    pub read_first: bool,
+    /// Tono del papel al leer: 0 blanco, 1 sepia, 2 suave.
+    pub paper: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: false, recents: vec![], signatures: vec![], last_dir: None, calm: false, panel: 292.0, split: 0.5, buddy: true, scenes: true, talk: 1, buddy_x: 1.0, told: 0, window: None, maximized: false }
+        Self { dark: false, recents: vec![], signatures: vec![], last_dir: None, calm: false, panel: 292.0, split: 0.5, buddy: true, scenes: true, talk: 1, buddy_x: 1.0, told: 0, window: None, maximized: false, read_first: true, paper: 0 }
     }
 }
 
